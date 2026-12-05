@@ -1,0 +1,1214 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, mbPerMinute, parsePaste, recordingQuality, slotsFromPaste } from '@sablemetrics/shared';
+import type { DexIndex, SavedTeamSummary, TutorGameLog, TutorRecording, TutorReviewJob, TutorSpeedClue, TutorStatus, TutorUpload, TutorWatchState } from '@sablemetrics/shared';
+import type { Signatures } from '../lib/streamer';
+import { ApiError, bumpDataVersion, getJson, sendJson, useApi } from '../lib/api';
+import { teamParam } from '../lib/localStore';
+import { saveTeamByName } from '../lib/teamFolder';
+import { dateTime } from '../lib/fmt';
+import { useFormat } from '../lib/format';
+import { narrate } from '../lib/turnLog';
+import { Card, Empty } from './ui';
+import { OpponentTeam } from './OpponentTeam';
+
+/**
+ * The Switch screen and your recorded matches, shared by Learn › Match Recorder (records only: no
+ * tutor) and Learn › Live Tutor (practice / casual: the tutor's panel beside the game).
+ */
+
+export const INPUT = 'w-full rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-sm';
+export const PRIMARY =
+  'rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:bg-accent-strong disabled:opacity-50';
+export const SUBTLE = 'rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-ink-2 hover:bg-surface disabled:opacity-50';
+export const pct = (x: number) => `${Math.round(x * 100)}%`;
+export const mb = (n: number) => `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
+
+/** Poll `url` every `ms` while `on`; the latest response (or error). */
+export function usePoll<T>(url: string, ms: number, on = true) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!on) return;
+    let alive = true;
+    const poll = () =>
+      getJson<T>(url)
+        .then((d) => alive && (setData(d), setError(null)))
+        .catch((e: Error) => alive && setError(e.message));
+    poll();
+    const t = setInterval(poll, ms);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [url, ms, on, tick]);
+  return { data, error, refresh: () => setTick((t) => t + 1) };
+}
+
+const DEVICE_KEY = 'sablemetrics.tutor.device';
+const FRAME_MS = 500; // frames sent to the tutor: 2 a second, like its own capture
+
+const STREAMER_KEY = 'sablemetrics.streamerMode';
+const savedStreamer = () => {
+  try {
+    return localStorage.getItem(STREAMER_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
+
+/** The saved capture device id (a per-browser convenience). */
+const savedDevice = () => {
+  try {
+    return localStorage.getItem(DEVICE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+};
+
+/**
+ * The Switch screen: the capture card as a camera in the browser (video + the card's audio, with the
+ * voice processing off so game sound stays clean), full screen with the tutor's panel beside it.
+ * While the tutor reads "this screen", a frame goes to it every FRAME_MS (skipped while the last
+ * is still uploading). Needs a secure page (localhost on the Mac the card is plugged into).
+ */
+export function SwitchScreen({
+  on,
+  onChange,
+  sending,
+  watching,
+  onWatch,
+  recording,
+  onRecorded,
+  quality = DEFAULT_RECORDING_QUALITY,
+  toolbar,
+  panel,
+}: {
+  on: boolean;
+  onChange: (on: boolean) => void;
+  /** The Live Tutor reads this screen. */
+  sending: boolean;
+  /** The Auto Match Recorder's detector is on (it reads this screen too). */
+  watching: boolean;
+  onWatch: (on: boolean) => void;
+  /** The recording being made (server side), if any. */
+  recording: TutorUpload | null;
+  onRecorded: () => void;
+  /** The Recording quality setting (TutorStatus.quality); the slider under the screen changes it. */
+  quality?: number;
+  /** Tutor controls, shown in the screen's own bar (so they work in full screen). */
+  toolbar?: ReactNode;
+  panel?: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [wanted, setWanted] = useState(savedDevice); // picked in the menu (or remembered)
+  const [device, setDevice] = useState(''); // the one open
+  const [muted, setMuted] = useState(false);
+  // Streamer Mode: cover the picture (and the tutor's panel) whenever the game shows the player's plans.
+  // Only what's on screen: recordings and the frames the tutor / recorder read come from the stream itself.
+  const [streamer, setStreamerState] = useState(savedStreamer);
+  const [covered, setCovered] = useState(true);
+  const setStreamer = (v: boolean) => {
+    setStreamerState(v);
+    try {
+      localStorage.setItem(STREAMER_KEY, v ? '1' : '0');
+    } catch {
+      /* not remembered this time */
+    }
+  };
+  const [error, setError] = useState<string | null>(null);
+  const supported = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+
+  // Open (or switch) the capture device while the screen is on.
+  useEffect(() => {
+    if (!on || !supported) return;
+    let cancelled = false;
+    let opened: MediaStream | null = null;
+    (async () => {
+      try {
+        // Device labels are only listed once camera access is granted.
+        let all = await navigator.mediaDevices.enumerateDevices();
+        if (!all.some((d) => d.kind === 'videoinput' && d.label)) {
+          (await navigator.mediaDevices.getUserMedia({ video: true })).getTracks().forEach((t) => t.stop());
+          all = await navigator.mediaDevices.enumerateDevices();
+        }
+        const cams = all.filter((d) => d.kind === 'videoinput');
+        const cam =
+          cams.find((d) => d.deviceId === wanted) ??
+          cams.find((d) => /hagibis|capture|usb video|cam link|elgato/i.test(d.label)) ??
+          cams.find((d) => !/facetime|built-in|iphone/i.test(d.label)) ??
+          cams[0];
+        if (!cam) throw new Error('No capture card found: is it plugged in?');
+        const mic = all.find((d) => d.kind === 'audioinput' && (d.groupId === cam.groupId || d.label === cam.label));
+        opened = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: cam.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+          audio: mic
+            ? { deviceId: { exact: mic.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+            : false,
+        });
+        if (cancelled) return opened.getTracks().forEach((t) => t.stop());
+        setDevices(cams);
+        setDevice(cam.deviceId);
+        try {
+          localStorage.setItem(DEVICE_KEY, cam.deviceId);
+        } catch {
+          /* storage unavailable: pick it again next time */
+        }
+        setStream(opened);
+        setError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : String(e));
+          onChange(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      opened?.getTracks().forEach((t) => t.stop());
+      setStream(null);
+    };
+  }, [on, wanted, supported]);
+
+  useEffect(() => {
+    if (video.current) video.current.srcObject = stream;
+  }, [stream]);
+
+  // Frames for the tutor and / or the match detector.
+  const reading = sending || watching;
+  useEffect(() => {
+    if (!reading || !stream) return;
+    const canvas = document.createElement('canvas');
+    let busy = false;
+    const t = setInterval(() => {
+      const v = video.current;
+      if (busy || !v || !v.videoWidth) return;
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      canvas.getContext('2d')?.drawImage(v, 0, 0);
+      busy = true;
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) return void (busy = false);
+          fetch('/api/tutor/frame', { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob })
+            .catch(() => {})
+            .finally(() => (busy = false));
+        },
+        'image/jpeg',
+        0.85,
+      );
+    }, FRAME_MS);
+    return () => clearInterval(t);
+  }, [reading, stream]);
+
+  // Full screen (the box: game + tutor panel + this bar); Exit is in the bar too, not only Esc.
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const onFs = () => setFull(document.fullscreenElement === box.current);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+  const fullscreen = () => (document.fullscreenElement ? document.exitFullscreen() : box.current?.requestFullscreen());
+
+  // Stream window: a second window with the same picture under Streamer Mode's covers, always muted
+  // (the sound stays here), for streaming software to capture (OBS: Window Capture). This window then
+  // shows the full picture, so you play from it as usual.
+  const [popup, setPopup] = useState<Window | null>(null);
+  const openPopup = () => {
+    const w = window.open('', 'sablemetrics-stream', 'popup,width=1280,height=720');
+    if (!w) return setError('The stream window was blocked: allow pop-ups for Sablemetrics and try again.');
+    w.document.title = 'Sablemetrics · Stream';
+    w.document.body.replaceChildren();
+    w.document.body.style.cssText = 'margin:0;background:#000;overflow:hidden';
+    setPopup(w);
+  };
+  useEffect(() => {
+    if (!popup) return;
+    const t = setInterval(() => popup.closed && setPopup(null), 500); // closed by the user
+    const close = () => popup.close();
+    window.addEventListener('pagehide', close); // Sablemetrics closed or reloaded: take it along
+    return () => {
+      clearInterval(t);
+      window.removeEventListener('pagehide', close);
+    };
+  }, [popup]);
+  useEffect(() => () => popup?.close(), [popup]); // the Switch screen left the page
+
+  // Recording: the browser records the stream (MediaRecorder) and uploads it in 2 s chunks, in order;
+  // the server compresses it to HEVC when it stops (both bitrates from the Recording quality setting).
+  const recorder = useRef<MediaRecorder | null>(null);
+  const [recError, setRecError] = useState<string | null>(null);
+  const record = async (auto = false) => {
+    if (!stream || recorder.current) return;
+    setRecError(null);
+    const mime = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'].find(
+      (t) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t),
+    );
+    if (!mime) return setRecError('This browser can’t record video.');
+    const type = mime.startsWith('video/mp4') ? 'video/mp4' : 'video/webm';
+    try {
+      const { recording: rec, videoBitsPerSecond = 5_000_000 } = await sendJson<{ recording: TutorUpload; videoBitsPerSecond?: number }>(
+        'POST',
+        '/api/tutor/recording',
+        { on: true, type, ...(auto && { auto: true }) },
+      );
+      const r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond });
+      let chain = Promise.resolve();
+      r.ondataavailable = (e) => {
+        if (!e.data.size) return;
+        chain = chain.then(() =>
+          fetch(`/api/tutor/recording/chunk?file=${encodeURIComponent(rec.file)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': type },
+            body: e.data,
+          }).then(
+            () => {},
+            () => setRecError('A part of the recording didn’t upload.'),
+          ),
+        );
+      };
+      r.onstop = () =>
+        void chain.then(() => sendJson('POST', '/api/tutor/recording', { on: false, file: rec.file })).finally(onRecorded);
+      r.start(2000);
+      recorder.current = r;
+    } catch (e) {
+      setRecError(e instanceof ApiError ? e.message : String(e));
+    }
+    onRecorded();
+  };
+  const stopRecording = () => {
+    auto.current.on = false;
+    if (recorder.current) {
+      recorder.current.stop();
+      recorder.current = null;
+    } else void sendJson('POST', '/api/tutor/recording', { on: false }).finally(onRecorded); // left over from a reload
+  };
+  useEffect(() => {
+    if (!stream && recorder.current) stopRecording(); // the screen was turned off
+  }, [stream]);
+  useEffect(() => () => recorder.current?.stop(), []);
+  const recordingHere = !!recorder.current || !!recording;
+
+  // Streamer Mode: every video frame → 32×18 thumbnail → hide / show (lib/streamer), covering at once.
+  const filtering = streamer || !!popup; // the stream window always has the covers
+  useEffect(() => {
+    if (!filtering || !stream) return;
+    setCovered(true);
+    let alive = true;
+    let handle = 0;
+    const v = video.current;
+    const canvas = document.createElement('canvas');
+    void Promise.all([import('../lib/streamer'), import('../lib/streamerSignatures.json')]).then(([lib, sig]) => {
+      if (!alive || !v) return;
+      const fp = lib.decode(sig.default as unknown as Signatures);
+      canvas.width = fp.w;
+      canvas.height = fp.h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+      ctx.imageSmoothingQuality = 'high';
+      const cover = new lib.Cover();
+      let last = true;
+      const check = () => {
+        if (!alive) return;
+        if (v.videoWidth) {
+          ctx.drawImage(v, 0, 0, fp.w, fp.h);
+          const hide = cover.update(lib.shouldHide(ctx.getImageData(0, 0, fp.w, fp.h).data, fp), performance.now());
+          if (hide !== last) setCovered((last = hide));
+        }
+        handle = 'requestVideoFrameCallback' in v ? v.requestVideoFrameCallback(check) : requestAnimationFrame(check);
+      };
+      check();
+    });
+    return () => {
+      alive = false;
+      if (v && 'cancelVideoFrameCallback' in v) v.cancelVideoFrameCallback(handle);
+      cancelAnimationFrame(handle);
+    };
+  }, [filtering, stream]);
+  // With a stream window the covers go there; this window is yours to play from.
+  const hideNow = streamer && covered && !popup;
+
+  // Auto Match Recorder: start at team preview / the first turn, stop a few seconds after the result.
+  // A match you stop by hand isn't restarted until the next one.
+  const [phase, setPhase] = useState<TutorWatchState['phase'] | null>(null);
+  const [boxTeam, setBoxTeam] = useState<TutorWatchState['box'] | null>(null);
+  // The Box team is saved into your saved teams (the shared Teams/ folder) whenever what's read changes. Needs the
+  // Pokémon data (/api/dex, from Sablemetrics when it's running).
+  const dex = useApi<DexIndex>('/api/dex'); // Professor's Eye has none: no Team Builder there
+  const [boxSaved, setBoxSaved] = useState<string | null>(null);
+  const boxKey = boxTeam?.team ? `${boxTeam.team}\n${boxTeam.paste}` : null;
+  useEffect(() => {
+    if (!boxTeam?.team || !dex.data || !boxTeam.slots.some((x) => x.species)) return;
+    const { slots } = slotsFromPaste(parsePaste(boxTeam.paste, { championsOnly: true }), dex.data);
+    if (!slots.length) return;
+    // Into your saved teams (the shared Teams/ folder, so every app sees it; else this browser).
+    saveTeamByName(boxTeam.team, slots.slice(0, 6), 'Imported from Pokémon Champions’ Box by the Match Recorder.')
+      .then((t) => {
+        setBoxSaved(t.name);
+        bumpDataVersion();
+      })
+      .catch(() => {
+        /* not saved (storage full or blocked): the paste file is still in the recordings folder */
+      });
+  }, [boxKey, dex.data]);
+  const auto = useRef({ on: false, starting: false, skip: false });
+  useEffect(() => {
+    if (!watching || !stream) return setPhase(null);
+    let alive = true;
+    const tick = async () => {
+      const st = await getJson<TutorWatchState>('/api/tutor/watch/state').catch(() => null);
+      if (!alive || !st) return;
+      setPhase(st.phase);
+      setBoxTeam(st.box ?? null);
+      const a = auto.current;
+      if (st.phase === 'idle' || st.phase === 'ended') a.skip = false;
+      if ((st.phase === 'preview' || st.phase === 'battle') && !recorder.current && !a.starting && !a.skip) {
+        a.starting = true;
+        a.on = true;
+        await record(true);
+        a.starting = false;
+      }
+      // Stop once the match's end screens have passed (the fade to black after WON / LOST, or the
+      // rewards screen); 45 s after the result if they weren't recognised.
+      if (st.phase === 'ended' && recorder.current && a.on && (st.done || (st.ended_t && Date.now() / 1000 - st.ended_t > 45)))
+        stopRecording();
+    };
+    const t = setInterval(() => void tick(), 1000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [watching, stream]);
+  const stopByHand = () => {
+    if (watching && phase !== 'ended') auto.current.skip = true;
+    stopRecording();
+  };
+
+  return (
+    <Card
+      title="Switch screen"
+      subtitle="Play from here: the capture card’s picture and sound, with the tutor beside it."
+      action={
+        <button type="button" className={on ? SUBTLE : PRIMARY} disabled={!supported} onClick={() => onChange(!on)}>
+          {on ? 'Turn off' : 'Show the Switch'}
+        </button>
+      }
+    >
+      <div
+        ref={box}
+        className={`grid gap-3 bg-surface ${panel ? 'lg:grid-cols-[minmax(0,1fr)_22rem]' : ''} [&:fullscreen]:h-screen [&:fullscreen]:grid-rows-[auto_minmax(0,1fr)] [&:fullscreen]:p-3`}
+      >
+        <div className={`flex flex-wrap items-center gap-2 ${panel ? 'lg:col-span-2' : ''}`}>
+          {toolbar}
+          {on && (
+            <button type="button" className={recordingHere ? PRIMARY : SUBTLE} onClick={recordingHere ? stopByHand : () => void record()}>
+              {recordingHere ? (
+                <>
+                  <span className="text-gem">●</span> Stop recording{recording ? ` (${mb(recording.bytes)})` : ''}
+                </>
+              ) : (
+                'Record'
+              )}
+            </button>
+          )}
+          <label
+            className="flex items-center gap-2 text-xs text-ink-2"
+            title="Starts recording when a match starts and stops after it ends. Records only: no advice. While it's on, opening a team in your Box imports it (scroll through the six to read every build)."
+          >
+            <input type="checkbox" checked={watching} disabled={!on && !watching} onChange={(e) => onWatch(e.target.checked)} />
+            Auto-record matches
+          </label>
+          {watching && on && boxTeam && <BoxImport box={boxTeam} savedTo={boxSaved} />}
+          {watching && on && (
+            <span className="text-xs text-ink-3">
+              {phase === 'preview' || phase === 'battle'
+                ? 'Match in progress'
+                : phase === 'ended'
+                  ? 'Match over'
+                  : 'Waiting for a match…'}
+            </span>
+          )}
+          <label
+            className="flex items-center gap-2 text-xs text-ink-2"
+            title="Covers the picture whenever team preview, the move / target screens or choosing a Pokémon is showing, so viewers can't see your plans. Only on screen: recordings keep the full picture."
+          >
+            <input type="checkbox" checked={streamer} onChange={(e) => setStreamer(e.target.checked)} />
+            Streamer Mode
+          </label>
+          {(on || popup) && (
+            <button
+              type="button"
+              className={popup ? PRIMARY : SUBTLE}
+              title="Opens a second window with the same picture and Streamer Mode’s covers, without sound, to capture in OBS (Window Capture). This window then shows everything, so you play from it."
+              onClick={() => (popup ? popup.close() : openPopup())}
+            >
+              {popup ? 'Close stream window' : 'Stream window'}
+            </button>
+          )}
+          <span className="flex-1" />
+          {on && devices.length > 1 && (
+            <select className={`${INPUT} w-auto`} value={device} onChange={(e) => setWanted(e.target.value)} aria-label="Capture device">
+              {devices.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label || 'Camera'}
+                </option>
+              ))}
+            </select>
+          )}
+          {on && (
+            <button type="button" className={SUBTLE} onClick={() => setMuted(!muted)}>
+              {muted ? 'Unmute' : 'Mute'}
+            </button>
+          )}
+          {(on || full) && (
+            <button type="button" className={SUBTLE} onClick={fullscreen}>
+              {full ? 'Exit full screen' : 'Full screen'}
+            </button>
+          )}
+        </div>
+        <div className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-lg bg-black">
+          {on ? (
+            <>
+              <video ref={video} autoPlay playsInline muted={muted} className="aspect-video max-h-full w-full object-contain" />
+              {hideNow && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black text-sm font-medium text-white/60" role="status">
+                  Streamer Mode
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="aspect-video w-full content-center p-6 text-center text-sm text-white/70">
+              {!supported
+                ? 'Open Sablemetrics on the Mac the capture card is plugged into (http://localhost) to see the Switch here.'
+                : (error ?? 'The Switch screen is off.')}
+            </p>
+          )}
+        </div>
+        {panel && (
+          <div className="relative min-h-0 overflow-auto">
+            {panel}
+            {hideNow && <div className="absolute inset-0 bg-surface" aria-hidden="true" />}
+          </div>
+        )}
+      </div>
+      <RecordingQuality
+        value={quality}
+        onSave={(q) => void sendJson('PUT', '/api/tutor/quality', { quality: q }).catch(() => {}).finally(onRecorded)}
+      />
+      {popup &&
+        createPortal(<StreamView stream={stream} covered={covered} deviceId={device} win={popup} />, popup.document.body)}
+      {popup && (
+        <p className="mt-2 text-xs text-ink-3">
+          Stream window open: capture it in OBS (Window Capture, “Sablemetrics · Stream”). It has Streamer Mode’s covers and no
+          sound; this window shows everything and plays the sound.
+        </p>
+      )}
+      {recError && <p className="mt-2 text-xs text-ink-2">{recError}</p>}
+      {sending && on && <p className="mt-2 text-xs text-ink-3">The tutor is reading this screen.</p>}
+    </Card>
+  );
+}
+
+/**
+ * The stream window's content (rendered into the pop-up): the capture card's picture, muted, under
+ * Streamer Mode's cover. It plays the main window's stream; if that browser won't play a stream from
+ * another window, it opens the card's video itself (video only, so there's still one sound output).
+ * Inline styles: the pop-up has none of the app's CSS. Exported for tests.
+ */
+export function StreamView({ stream, covered, deviceId, win }: { stream: MediaStream | null; covered: boolean; deviceId: string; win: Window }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const v = ref.current;
+    if (!v || !stream) return;
+    v.srcObject = stream;
+    void v.play().catch(() => {});
+    let own: MediaStream | null = null;
+    const t = setTimeout(async () => {
+      if (v.videoWidth || !deviceId || !win.navigator.mediaDevices) return;
+      try {
+        own = await win.navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+        v.srcObject = own;
+        void v.play().catch(() => {});
+      } catch {
+        /* the cover still shows: nothing leaks */
+      }
+    }, 2000);
+    return () => {
+      clearTimeout(t);
+      own?.getTracks().forEach((x) => x.stop());
+    };
+  }, [stream, deviceId, win]);
+  const fill = { position: 'absolute', inset: 0, width: '100%', height: '100%' } as const;
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: '#000' }}>
+      <video ref={ref} autoPlay playsInline muted style={{ ...fill, objectFit: 'contain' }} />
+      {(covered || !stream) && (
+        <div
+          role="status"
+          style={{ ...fill, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#000', color: 'rgba(255,255,255,.6)', font: '600 24px system-ui, sans-serif' }}
+        >
+          {stream ? 'Streamer Mode' : 'The Switch screen is off'}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The team read from Pokémon Champions' Box screen, and where it's saved (exported for tests). */
+export function BoxImport({ box, savedTo }: { box: NonNullable<TutorWatchState['box']>; savedTo?: string | null }) {
+  const n = box.slots.length;
+  return (
+    <span className="text-xs text-ink-2" title={box.paste}>
+      Box team <b className="text-ink">{box.team ?? '?'}</b>: {box.complete} of {n} build{n === 1 ? '' : 's'} read
+      {box.complete < n ? ' (scroll through the rest)' : ''}
+      {savedTo || box.saved ? ` · saved${savedTo ? ` to Team Builder “${savedTo}”` : ''}${box.saved ? ` (${box.saved.file})` : ''}` : ''}
+    </span>
+  );
+}
+
+/**
+ * The Recording quality slider under the Switch screen (Match Recorder, Live Tutor), Best quality … Most compressed
+ * (saved on the server; new recordings and Compress use it). Exported for tests.
+ */
+export function RecordingQuality({ value, onSave }: { value: number; onSave: (q: number) => void }) {
+  const [q, setQ] = useState(value);
+  useEffect(() => setQ(value), [value]);
+  const step = recordingQuality(q);
+  const last = RECORDING_QUALITIES.length - 1;
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+      <label htmlFor="recording-quality" className="font-medium">
+        Recording quality
+      </label>
+      <span className="text-xs text-ink-3">{RECORDING_QUALITIES[0].label}</span>
+      <input
+        id="recording-quality"
+        type="range"
+        min={0}
+        max={last}
+        step={1}
+        value={q}
+        aria-valuetext={step.label}
+        className="w-40 max-w-full"
+        onChange={(e) => setQ(Number(e.target.value))}
+        onPointerUp={() => q !== value && onSave(q)}
+        onKeyUp={() => q !== value && onSave(q)}
+        onBlur={() => q !== value && onSave(q)}
+      />
+      <span className="text-xs text-ink-3">{recordingQuality(last).label}</span>
+      <span className="text-xs text-ink-2">
+        <b className="text-ink">{step.label}</b>
+        {q === DEFAULT_RECORDING_QUALITY && ' (default)'}: ~{step.kbps >= 1000 ? `${step.kbps / 1000} Mbit/s` : `${step.kbps} kbit/s`}, about{' '}
+        {mbPerMinute(step.kbps)} MB a minute
+        {q > DEFAULT_RECORDING_QUALITY && '. Small text may blur, which can make Analyse with BillBot less accurate'}
+      </span>
+    </div>
+  );
+}
+
+/** Turn the Auto Match Recorder's detector on / off. */
+export const setWatching = (on: boolean, done: () => void) =>
+  void sendJson('POST', '/api/tutor/watch', { on }).catch(() => {}).finally(done);
+
+export function TeamSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const teams = useApi<SavedTeamSummary[]>('/api/saved-teams').data ?? [];
+  return (
+    <select className={INPUT} value={value} onChange={(e) => onChange(e.target.value)}>
+      <option value="">No team (no BillBot pick)</option>
+      {teams.map((t) => (
+        <option key={t.id} value={`local:${t.id}`}>
+          {t.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** Your recordings: watch, review, favorite, delete (exported for tests). */
+const CHUNK = 16 * 1024 * 1024;
+
+const WHEN = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+/** A recording's heading: when it started (from its "2026-11-04 21-39-25…" name, else the file's
+ * time) and who it was against; footage with no battle seen (the Box, team building) is just
+ * "Recording". */
+export function recordingTitle(r: Pick<TutorRecording, 'file' | 'modifiedAt' | 'opponent' | 'hasLog'>): string {
+  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d)-(\d\d)-(\d\d)/.exec(r.file);
+  const d = m ? new Date(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!) : new Date(r.modifiedAt);
+  return `${WHEN.format(d)} · ${r.opponent ? `vs ${r.opponent}` : r.hasLog ? 'Battle' : 'Recording'}`;
+}
+
+/** Won / Lost / Draw from a turn log's result (anything else isn't a finished game). */
+export function outcome(result: string | null | undefined): 'won' | 'lost' | 'draw' | null {
+  const r = (result ?? '').toLowerCase();
+  return r === 'won' ? 'won' : r === 'lost' ? 'lost' : r === 'draw' || r === 'tie' ? 'draw' : null;
+}
+
+/** Your record over the recorded matches (exported for tests). */
+export function recordOf(recs: Pick<TutorRecording, 'result'>[]): { won: number; lost: number; draw: number } {
+  const n = { won: 0, lost: 0, draw: 0 };
+  for (const r of recs) {
+    const o = outcome(r.result);
+    if (o) n[o]++;
+  }
+  return n;
+}
+
+const RESULT_STYLE = {
+  won: 'bg-green/20 text-green ring-green/40',
+  lost: 'bg-red/20 text-red ring-red/40',
+  draw: 'bg-amber-400/20 text-amber-500 ring-amber-400/40',
+} as const;
+const RESULT_LABEL = { won: 'Won', lost: 'Lost', draw: 'Draw' } as const;
+
+function ResultBadge({ result }: { result: string | null | undefined }) {
+  const o = outcome(result);
+  if (!o) return result ? <b className="ml-2 text-xs text-ink-2">{result}</b> : null;
+  return <b className={`ml-2 rounded px-1.5 py-0.5 text-xs uppercase tracking-wide ring-1 ${RESULT_STYLE[o]}`}>{RESULT_LABEL[o]}</b>;
+}
+
+function RecordBar({ recs }: { recs: TutorRecording[] }) {
+  const n = recordOf(recs);
+  const games = n.won + n.lost + n.draw;
+  if (!games) return null;
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2 text-sm" aria-label="Your record in recorded matches">
+      <span className="font-medium">Record</span>
+      {(['won', 'lost', 'draw'] as const).map((k) => (
+        <span key={k} className={`rounded-md px-2 py-0.5 font-semibold tabular-nums ring-1 ${RESULT_STYLE[k]}`}>
+          {n[k]} {RESULT_LABEL[k]}
+        </span>
+      ))}
+      <span className="text-xs text-ink-3">
+        {Math.round((100 * n.won) / games)}% won over {games} match{games === 1 ? '' : 'es'}
+      </span>
+    </div>
+  );
+}
+
+/** Tools › Match Viewer's list of recordings (watch, turn log, BillBot's review, manage). */
+export function Recordings({ status, onChange }: { status: TutorStatus | null; onChange: () => void }) {
+  const { format } = useFormat();
+  const [importing, setImporting] = useState<string | null>(null);
+  const [team, setTeam] = useState('');
+  const [open, setOpen] = useState<string | null>(null);
+  /** The recording whose opponent's team is shown (View Opponent's Team). */
+  const [foe, setFoe] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [onlyFav, setOnlyFav] = useState(false);
+  const [q, setQ] = useState('');
+  const review = status?.review ?? null;
+  const reviewing = !!review && !review.finishedAt;
+  const live = status?.live ?? null;
+  const all = status?.recordings ?? [];
+  // Search: file name, opponent, result and the Pokémon in it (every word must match).
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const haystack = (r: TutorRecording) => [r.file, r.opponent ?? '', r.result ?? '', ...(r.pokemon ?? [])].join(' ').toLowerCase();
+  const shown = all.filter((r) => (!onlyFav || r.favorite) && words.every((w) => haystack(r).includes(w)));
+  const compressing = new Set(status?.compressing ?? []);
+  const quality = status?.quality ?? DEFAULT_RECORDING_QUALITY;
+  const url = (r: TutorRecording) => `/api/tutor/recordings/${encodeURIComponent(r.file)}`;
+  const act = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : String(e));
+    }
+    onChange();
+  };
+  /** Import a video file (an OBS recording, …) in chunks, so it can be watched and analysed. */
+  const importFile = async (f: File) => {
+    setError(null);
+    try {
+      const { recording: rec } = await sendJson<{ recording: TutorUpload }>('POST', '/api/tutor/recording', { on: true, name: f.name });
+      for (let at = 0; at < f.size; at += CHUNK) {
+        setImporting(`Importing ${f.name}: ${Math.round((at / f.size) * 100)}%`);
+        const res = await fetch(`/api/tutor/recording/chunk?file=${encodeURIComponent(rec.file)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': /\.webm$/i.test(rec.file) ? 'video/webm' : 'video/mp4' },
+          body: f.slice(at, at + CHUNK),
+        });
+        if (!res.ok) throw new Error('The import stopped part-way.');
+      }
+      await sendJson('POST', '/api/tutor/recording', { on: false, file: rec.file });
+    } catch (e) {
+      setError(e instanceof ApiError || e instanceof Error ? e.message : String(e));
+    }
+    setImporting(null);
+    onChange();
+  };
+  const star = (r: TutorRecording) => act(() => sendJson('PUT', `${url(r)}/favorite`, { favorite: !r.favorite }));
+  const remove = (r: TutorRecording) => {
+    const warn = r.favorite ? ' It’s one of your favorites.' : '';
+    if (!window.confirm(`Delete “${r.file}” and its turn log?${warn} This can’t be undone.`)) return;
+    if (open === r.file) setOpen(null);
+    void act(() => sendJson('DELETE', url(r)));
+  };
+
+  const start = async (r: TutorRecording) => {
+    setError(null);
+    try {
+      await sendJson('POST', '/api/tutor/review', {
+        file: r.file,
+        ...(team && { team: teamParam(team) }),
+        ...(format && { format: format.id }),
+      });
+      setOpen(r.file);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : String(e));
+    }
+    onChange();
+  };
+
+  return (
+    <Card
+      title="Your recordings"
+      subtitle="Turn-by-turn log of a recorded game, and BillBot’s review of your moves when you pick your team."
+    >
+      <RecordBar recs={all} />
+      <div className="mb-3 flex flex-wrap items-center gap-3">
+        <div className="w-full max-w-xs" title="Your team in these matches, for BillBot’s review of your moves">
+          <TeamSelect value={team} onChange={setTeam} />
+        </div>
+        <label className={`${SUBTLE} cursor-pointer`}>
+          Import a video…
+          <input
+            type="file"
+            accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mkv"
+            className="sr-only"
+            disabled={!!importing}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) void importFile(f);
+            }}
+          />
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={onlyFav} onChange={(e) => setOnlyFav(e.target.checked)} />
+          Favorites only
+        </label>
+        <input
+          type="search"
+          className={`${INPUT} max-w-xs`}
+          placeholder="Search: opponent, Pokémon, won / lost…"
+          aria-label="Search recordings"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        <span className="flex-1" />
+        <button type="button" className={SUBTLE} onClick={() => act(() => sendJson('POST', '/api/tutor/recordings/open'))}>
+          Open save folder
+        </button>
+        <button
+          type="button"
+          className={SUBTLE}
+          title={status?.saveDir}
+          onClick={() => act(() => sendJson('POST', '/api/tutor/location/choose'))}
+        >
+          Set save location…
+        </button>
+      </div>
+      {!all.length ? (
+        <Empty>No recordings yet: record a match from the Switch screen (or turn on Auto-record matches), or import a video.</Empty>
+      ) : !shown.length ? (
+        <Empty>{q ? 'No recordings match your search.' : 'No favorites yet: star a recording to keep it at the top.'}</Empty>
+      ) : (
+        <ul className="divide-y divide-line">
+          {shown.map((r) => (
+            <li key={r.file} className="py-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className={`rounded px-1 text-lg leading-none ${r.favorite ? 'text-gem' : 'text-ink-2 hover:text-ink'}`}
+                  aria-pressed={r.favorite}
+                  aria-label={r.favorite ? `Unfavorite ${r.file}` : `Favorite ${r.file}`}
+                  title={r.favorite ? 'Unfavorite' : 'Favorite'}
+                  onClick={() => star(r)}
+                >
+                  {r.favorite ? '★' : '☆'}
+                </button>
+                <span className="min-w-0 flex-1 truncate" title={r.file}>
+                  <span className="font-medium">{recordingTitle(r)}</span>
+                  <ResultBadge result={r.result} />
+                  {!r.hasLog && <span className="ml-2 text-xs text-ink-3">no battle seen</span>}
+                  <span className="ml-2 text-xs text-ink-3">{r.file}</span>
+                </span>
+                <span className="text-xs text-ink-3">
+                  {dateTime(r.modifiedAt)} · {mb(r.size)}
+                </span>
+                <button
+                  type="button"
+                  className={SUBTLE}
+                  disabled={reviewing}
+                  title="Reads the whole recording: its turn log with turn times, and BillBot’s review of your moves when you pick your team"
+                  onClick={() => start(r)}
+                >
+                  {reviewing && review?.file === r.file ? 'Analysing…' : r.reviewed ? 'Analyse again' : 'Analyse with BillBot'}
+                </button>
+                <button type="button" className={SUBTLE} onClick={() => setOpen(open === r.file ? null : r.file)}>
+                  {open === r.file ? 'Hide' : 'Watch'}
+                </button>
+                {r.hasLog && (
+                  <button
+                    type="button"
+                    className={SUBTLE}
+                    title="Their team as far as this recording showed it, with their natures and stat points worked out from your imported team; export it to Sablemetrics"
+                    onClick={() => setFoe(foe === r.file ? null : r.file)}
+                  >
+                    {foe === r.file ? "Hide Opponent's Team" : "View Opponent's Team"}
+                  </button>
+                )}
+                {!r.compressed && (
+                  <button
+                    type="button"
+                    className={SUBTLE}
+                    disabled={compressing.has(r.file)}
+                    title={`Re-encode as HEVC at the Recording quality setting (${recordingQuality(quality).label}, set under the Switch screen): faster seeking, and usually much smaller`}
+                    onClick={() => act(() => sendJson('POST', `${url(r)}/compress`))}
+                  >
+                    {compressing.has(r.file) ? 'Compressing…' : 'Compress'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={SUBTLE}
+                  disabled={
+                    (reviewing && review?.file === r.file) ||
+                    (live?.source.kind === 'recording' && live.source.file === r.file) ||
+                    compressing.has(r.file)
+                  }
+                  onClick={() => remove(r)}
+                >
+                  Delete
+                </button>
+              </div>
+              {reviewing && review?.file === r.file && <ReviewProgress job={review} />}
+              {review?.file === r.file && review.ok === false && (
+                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-xs text-ink-2">{review.output}</pre>
+              )}
+              {foe === r.file && <OpponentTeam file={r.file} />}
+              {open === r.file && <Replay rec={r} version={r.modifiedAt + r.reviewed + review?.finishedAt} />}
+            </li>
+          ))}
+        </ul>
+      )}
+      {status?.saveDir && <p className="mt-2 text-xs text-ink-3">Saved in {status.saveDir}</p>}
+      {importing && <p className="mt-2 text-sm text-ink-3">{importing}</p>}
+      {error && <p className="mt-2 text-sm text-ink-2">{error}</p>}
+    </Card>
+  );
+}
+
+const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+
+/** A recording's player with its turn markers (from its turn log): click a turn to jump there;
+ * Previous / Next turn, or [ and ], step between them. */
+const LEAD_IN = 1; // s before a turn's marker, so its start is on screen
+const BUFFER_AHEAD = 4; // s buffered past the jump before playing
+
+/** Whether [t, t + secs] (or to the end) is buffered, so playback from t won't stall (exported for tests). */
+export function bufferedAhead(buffered: { length: number; start(i: number): number; end(i: number): number }, t: number, secs: number, duration: number): boolean {
+  const until = Number.isFinite(duration) ? Math.min(t + secs, duration - 0.1) : t + secs;
+  for (let i = 0; i < buffered.length; i++) if (buffered.start(i) <= t + 0.1 && buffered.end(i) >= until) return true;
+  return false;
+}
+
+/** Playback speeds offered under a replay (exported for tests). */
+export const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
+const SPEED_KEY = 'sablemetrics.replaySpeed';
+const savedSpeed = () => {
+  try {
+    const v = Number(localStorage.getItem(SPEED_KEY));
+    return (SPEEDS as readonly number[]).includes(v) ? v : 1;
+  } catch {
+    return 1;
+  }
+};
+/** The next speed up (dir 1) or down (-1) from `rate`, clamped to SPEEDS (exported for tests). */
+export const stepSpeed = (rate: number, dir: 1 | -1) => {
+  const i = SPEEDS.findIndex((s) => s >= rate - 1e-9);
+  const at = i < 0 ? SPEEDS.length - 1 : i;
+  return SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, at + dir))]!;
+};
+const speedLabel = (s: number) => `${s}×`;
+
+/** The speed buttons under a replay (exported for tests). */
+export function PlaybackSpeed({ rate, onRate }: { rate: number; onRate: (r: number) => void }) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Playback speed">
+      <span className="mr-1 text-xs text-ink-3" title="Shortcuts: < slower, > faster">
+        Speed
+      </span>
+      {SPEEDS.map((s) => (
+        <button
+          key={s}
+          type="button"
+          aria-pressed={rate === s}
+          className={`rounded-md border px-2 py-0.5 text-xs tabular-nums ${
+            rate === s ? 'border-accent bg-accent text-accent-ink' : 'border-line bg-surface-2 text-ink-2 hover:bg-surface'
+          }`}
+          onClick={() => onRate(s)}
+        >
+          {speedLabel(s)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Replay({ rec, version }: { rec: TutorRecording; version: string }) {
+  const video = useRef<HTMLVideoElement>(null);
+  const [rate, setRateState] = useState(savedSpeed);
+  const setRate = (r: number) => {
+    setRateState(r);
+    try {
+      localStorage.setItem(SPEED_KEY, String(r));
+    } catch {
+      /* not remembered this time */
+    }
+  };
+  // Applied to the element whenever it changes, and again once a (re)loaded video's metadata is in
+  // (loading a new source resets the rate to 1).
+  const applyRate = () => {
+    const v = video.current;
+    if (v) v.defaultPlaybackRate = v.playbackRate = rate;
+  };
+  useEffect(applyRate, [rate]);
+  const [log, setLog] = useState<TutorGameLog | null>(null);
+  const [now, setNow] = useState(0);
+  useEffect(() => {
+    if (!rec.hasLog) return setLog(null);
+    getJson<TutorGameLog>(`/api/tutor/recordings/${encodeURIComponent(rec.file)}/log`).then(setLog, () => setLog(null));
+  }, [rec.file, rec.hasLog, version]);
+  const marks = turnMarks(log);
+  const [loading, setLoading] = useState<{ text: string; turn: number } | null>(null);
+  // While jumping, the browser reports the positions it passes through as it searches the file (the
+  // clock seems to run though nothing plays): the highlight stays on the turn being loaded.
+  const current = loading ? loading.turn : marks.reduce((c, m, i) => (m.t <= now + LEAD_IN + 0.25 ? i : c), -1);
+  const jump = useRef(0); // the latest jump: an older one still waiting gives up
+
+  /** Jump to a turn without missing its start: pause, seek a moment before it, wait until the browser
+   * has really got there and buffered a few seconds ahead (recordings without a seek index, like the
+   * browser's WebM, take a while and can land off-target: then seek again), and only then play. */
+  const seek = async (i: number) => {
+    const v = video.current;
+    const m = marks[i];
+    if (!m || !v) return;
+    const id = ++jump.current;
+    const target = Math.max(0, m.t - LEAD_IN);
+    const stale = () => id !== jump.current;
+    v.pause();
+    setLoading({ text: m.turn > 0 ? `Loading turn ${m.turn}…` : m.turn === 0 ? 'Loading the leads…' : 'Loading team preview…', turn: i });
+    const deadline = Date.now() + 15_000;
+    for (let attempt = 0; attempt < 3 && !stale(); attempt++) {
+      v.currentTime = target;
+      await new Promise<void>((resolve) => {
+        const done = () => (v.removeEventListener('seeked', done), resolve());
+        v.addEventListener('seeked', done);
+        setTimeout(done, 8000);
+      });
+      if (Math.abs(v.currentTime - target) <= 0.5) break; // landed where asked
+    }
+    while (!stale() && Date.now() < deadline && !bufferedAhead(v.buffered, target, BUFFER_AHEAD, v.duration))
+      await new Promise((r) => setTimeout(r, 100));
+    if (stale()) return;
+    setLoading(null);
+    void v.play().catch(() => {});
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === '[') seek(Math.max(0, current - 1));
+    if (e.key === ']') seek(Math.min(marks.length - 1, current + 1));
+    if (e.key === '<' || e.key === '>') setRate(stepSpeed(rate, e.key === '>' ? 1 : -1));
+  };
+  return (
+    <div className="mt-2" onKeyDown={onKey}>
+      <div className="relative max-w-3xl">
+        <video
+          ref={video}
+          controls={!loading} // its clock moves while the browser searches: hidden until playback resumes
+          preload="metadata"
+          src={`/api/tutor/recordings/${encodeURIComponent(rec.file)}/video`}
+          className="aspect-video w-full rounded-lg bg-black"
+          onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)}
+          onLoadedMetadata={applyRate}
+          // The browser's own menu (where it has one) changes it too: keep the buttons in step.
+          onRateChange={(e) => {
+            const r = e.currentTarget.playbackRate;
+            if ((SPEEDS as readonly number[]).includes(r) && r !== rate) setRate(r);
+          }}
+        />
+        {loading && (
+          <div
+            className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-black/50 text-sm text-white"
+            role="status"
+          >
+            <span
+              className="size-10 animate-spin rounded-full border-4 border-white/30 border-t-white motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            {loading.text}
+          </div>
+        )}
+      </div>
+      <PlaybackSpeed rate={rate} onRate={setRate} />
+      {!rec.compressed && marks.length > 0 && (
+        <p className="mt-1 text-xs text-ink-3">Jumping to turns is slow in this file: Compress it for instant jumps.</p>
+      )}
+      <TurnMarkers marks={marks} current={current} onSeek={(i) => void seek(i)} />
+      {log && <GameLog log={log} />}
+    </div>
+  );
+}
+
+/** Team preview's bookmark: its own `turn`, before the leads (turn 0). */
+export const PREVIEW_MARK = -1;
+const PREVIEW_GAP = 5; // s: a start this much before the leads is team preview (logs from before preview_t)
+
+/** A replay's bookmarks: Team Preview (when the recording has it), the leads, then each turn (exported for tests). */
+export function turnMarks(log: Pick<TutorGameLog, 'log' | 'preview_t' | 'started_t'> | null): { turn: number; t: number }[] {
+  const turns = (log?.log ?? []).filter((t) => t.t != null).map((t) => ({ turn: t.turn, t: t.t as number }));
+  const first = turns[0]?.t;
+  const preview = log?.preview_t ?? (log?.started_t != null && first != null && first - log.started_t > PREVIEW_GAP ? log.started_t : null);
+  return preview != null && (first == null || preview < first) ? [{ turn: PREVIEW_MARK, t: preview }, ...turns] : turns;
+}
+
+/** A bookmark's name: Team Preview, Leads, Turn N. */
+export const markLabel = (turn: number) => (turn === PREVIEW_MARK ? 'Team Preview' : turn === 0 ? 'Leads' : `Turn ${turn}`);
+
+/** The turn chips under a replay (exported for tests). */
+export function TurnMarkers({
+  marks,
+  current,
+  onSeek,
+}: {
+  marks: { turn: number; t: number }[];
+  current: number;
+  onSeek: (i: number) => void;
+}) {
+  if (!marks.length)
+    return (
+      <p className="mt-2 text-xs text-ink-3">
+        No turn markers yet: they come from the Auto Match Recorder, or from analysing the recording.
+      </p>
+    );
+  return (
+    <div className="mt-2 flex max-w-3xl flex-wrap items-center gap-1.5" role="group" aria-label="Jump to a turn">
+      <button type="button" className={SUBTLE} disabled={current <= 0} onClick={() => onSeek(current - 1)}>
+        ‹ Previous turn
+      </button>
+      {marks.map((m, i) => (
+        <button
+          key={m.turn}
+          type="button"
+          aria-current={i === current ? 'true' : undefined}
+          className={`rounded-md border px-2 py-1 text-xs ${i === current ? 'border-accent bg-accent text-accent-ink' : 'border-line bg-surface-2 text-ink-2 hover:bg-surface'}`}
+          onClick={() => onSeek(i)}
+        >
+          {markLabel(m.turn)} <span className="opacity-70">{clock(m.t)}</span>
+        </button>
+      ))}
+      <button type="button" className={SUBTLE} disabled={current >= marks.length - 1} onClick={() => onSeek(current + 1)}>
+        Next turn ›
+      </button>
+    </div>
+  );
+}
+
+const name = (w: { actor: string; foe: boolean }) => `${w.foe ? 'the opposing ' : ''}${w.actor}`;
+
+/** A speed clue in words: "Staraptor > the opposing Pelipper > Incineroar (entry abilities)". */
+export function describeClue(c: TutorSpeedClue): string {
+  // "moves" (the usual case: who moved first) goes without saying; the other ways are worth naming.
+  const notes = [...(c.how === 'moves' ? [] : [c.how]), ...(c.trick_room ? ['Trick Room, so reversed'] : []),
+    ...(c.tailwind?.length ? [`with ${c.tailwind.map((s) => (s === 'foe' ? 'their' : 'your')).join(' and ')} Tailwind`] : [])];
+  return `${c.order.map(name).join(' > ')}${notes.length ? ` (${notes.join(', ')})` : ''}`;
+}
+
+function GameLog({ log }: { log: TutorGameLog }) {
+  const lines = narrate(log.log);
+  return (
+    <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
+      <div>
+        <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-ink-3">
+          Turn log <span className="font-normal normal-case tracking-normal"><span className="text-up">you</span> · <span className="text-down">opponent</span></span>
+        </h3>
+        {log.log
+          .filter((t) => t.events.length)
+          .map((t) => (
+            <div key={t.turn} className="mb-1">
+              <b>{t.turn ? `Turn ${t.turn}` : 'Leads'}</b>
+              <ul className="pl-3">
+                {(lines.get(t.turn) ?? []).map((l, i) => (
+                  <li key={i} className={`${l.sub ? 'pl-4 text-xs' : ''} ${l.side === 'you' ? 'text-up' : l.side === 'foe' ? 'text-down' : 'text-ink-2'}`}>
+                    {l.sub ? '↳ ' : ''}
+                    {l.text}
+                  </li>
+                ))}
+                {(log.speed ?? [])
+                  .filter((c) => c.turn === t.turn)
+                  .map((c, i) => (
+                    <li key={`s${i}`} className="text-ink-3" title="What the order of actions says about Speed">
+                      Speed: {describeClue(c)}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ))}
+      </div>
+      {log.review && (
+        <div>
+          <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-ink-3">BillBot’s review</h3>
+          {log.review.map((r) => (
+            <div key={r.turn} className={`mb-2 rounded-lg border px-3 py-2 ${r.turning_point ? 'border-accent' : 'border-line'}`}>
+              <b>Turn {r.turn}</b>{' '}
+              <span className="text-xs text-ink-3">
+                value {r.value >= 0 ? '+' : ''}
+                {r.value.toFixed(2)}
+                {r.turning_point && ' · turning point'}
+              </span>
+              {r.slots.map((s, i) => (
+                <div key={i}>
+                  {s.agree ? '✓' : '·'} {s.pokemon}: you {s.you ?? '?'}; BillBot {s.chosen}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** How far BillBot's analysis of a recording has got: the share of the video read, then its review of the moves. */
+function ReviewProgress({ job }: { job: TutorReviewJob }) {
+  const p = job.progress;
+  const pct = p && p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : null;
+  const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const label = !p
+    ? 'Starting: opening the video…'
+    : p.stage === 'review'
+      ? 'Video read. BillBot is reviewing your moves turn by turn…'
+      : `Reading the video: ${mmss(p.done)} of ${mmss(p.total)}`;
+  return (
+    <div className="mt-1.5" role="status" aria-live="polite">
+      <div
+        className="h-1.5 overflow-hidden rounded bg-surface-2"
+        role="progressbar"
+        aria-label="Analysis progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct ?? undefined}
+      >
+        <div
+          className={`h-1.5 rounded bg-accent transition-[width] duration-500 ${pct == null || p?.stage === 'review' ? 'animate-pulse' : ''}`}
+          style={{ width: `${pct ?? 5}%` }}
+        />
+      </div>
+      <p className="mt-0.5 text-xs text-ink-3">{label}</p>
+    </div>
+  );
+}

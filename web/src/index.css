@@ -1,0 +1,432 @@
+@import 'tailwindcss';
+
+/*
+ * Theme tokens. Dark neumorphic by default; light when the user picks it (data-theme on <html>).
+ * The palette: deep shadowy purples with gem colours: gem cyan (--accent, the one highlight colour) and a
+ * raspberry-red gem (--gem): Mega labels and Mega Stones, the recording dot, favourites, the logo's light. Surfaces sit close to the
+ * background and get their depth from paired shadows (--neu-*): raised for cards and buttons, inset for
+ * fields, tracks and pressed / active controls. Data colors (bar, up, down, green, red) are separate and
+ * validated for CVD separation and contrast against each mode's surface; the accent is chrome only.
+ */
+:root {
+  color-scheme: dark;
+  --bg: #17121f;
+  --surface: #1c1626;
+  --surface-2: #231b30;
+  --border: #30263f;
+  --ink: #efeaf7;
+  --ink-2: #c5bcd4;
+  --ink-3: #9a8fad;
+  --accent: #5ce8f2;
+  --accent-strong: #3fd3df;
+  --accent-ink: #061418;
+  --gem: #ff4d94;
+  --glow: rgb(92 232 242 / 0.35);
+  --glow-soft: rgb(92 232 242 / 0.18);
+  --bar: #3987e5;
+  --track: #130f1a;
+  --up: #3987e5;
+  --down: #e66767;
+  /* Chart series (categorical, fixed order; validated on --surface: CVD ΔE ≥ 8.4, normal ≥ 19.3). */
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --green: #4ade80;
+  --red: #e66767;
+  --shade: rgb(0 0 0 / 0.6);
+  --light: rgb(200 170 255 / 0.05);
+  --border-strong: #4d3f66;
+  /* Result tiers (Unique Winners badges): readable text on their own tint in both themes. */
+  --tier-winner: #f5c04a;
+  --tier-top4: #5cc8ff;
+  --tier-top8: #c0a6ff;
+  --tier-top16: #5fe3a1;
+  /* Local-events calendar: one colour per distinct event, readable on their tint. */
+  --ev-0: #5cc8ff;
+  --ev-1: #ff8a5c;
+  --ev-2: #c0a6ff;
+  --ev-3: #5fe3a1;
+  --ev-4: #ffd166;
+  --ev-5: #ff6fa8;
+  --ev-6: #7ee0d8;
+  --ev-7: #e3a35f;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #e8e3f0;
+  --surface: #ece7f4;
+  --surface-2: #e3dcee;
+  --border: #d4cae3;
+  --ink: #1d1627;
+  --ink-2: #4a3f5b;
+  --ink-3: #615575;
+  --accent: #006b78;
+  --accent-strong: #005965;
+  --accent-ink: #ffffff;
+  --gem: #b8155f;
+  --glow: rgb(0 170 190 / 0.3);
+  --glow-soft: rgb(0 170 190 / 0.15);
+  --bar: #2a78d6;
+  --track: #d8d0e5;
+  --up: #2a78d6;
+  --down: #d03b3b;
+  /* Light: four series sit below 3:1 on --surface, so charts also give a legend, tooltip and table. */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --series-5: #e87ba4;
+  --green: #15803d;
+  --red: #d03b3b;
+  --shade: rgb(150 135 185 / 0.55);
+  --light: rgb(255 255 255 / 0.9);
+  --border-strong: #ad9cc6;
+  --tier-winner: #7a4f00;
+  --tier-top4: #0a5596;
+  --tier-top8: #5532b8;
+  --tier-top16: #0b5f33;
+  --ev-0: #0a5596;
+  --ev-1: #a3400f;
+  --ev-2: #5532b8;
+  --ev-3: #0b5f33;
+  --ev-4: #7a5600;
+  --ev-5: #a0174f;
+  --ev-6: #0d6660;
+  --ev-7: #7a4a12;
+}
+
+:root {
+  --neu-lg: 8px 8px 18px var(--shade), -6px -6px 16px var(--light);
+  --neu-sm: 3px 3px 7px var(--shade), -2px -2px 6px var(--light);
+  --neu-in: inset 3px 3px 7px var(--shade), inset -2px -2px 6px var(--light);
+  --neu-in-sm: inset 1px 1px 3px var(--shade), inset -1px -1px 2px var(--light);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-ink: var(--accent-ink);
+  --color-gem: var(--gem);
+  --color-bar: var(--bar);
+  --color-track: var(--track);
+  --color-up: var(--up);
+  --color-down: var(--down);
+  --color-green: var(--green);
+  --color-red: var(--red);
+  /* Tailwind's shadow utilities are the neumorphic ones. */
+  --shadow-sm: var(--neu-sm);
+  --shadow: var(--neu-sm);
+  --shadow-md: var(--neu-lg);
+  --shadow-lg: var(--neu-lg);
+  --shadow-xl: var(--neu-lg);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--ink);
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+  background: var(--glow);
+}
+
+html {
+  scrollbar-color: var(--border) var(--bg);
+}
+
+@layer base {
+  /* Checkboxes, radios and sliders in the highlight colour. */
+  input[type='checkbox'],
+  input[type='radio'],
+  input[type='range'] {
+    accent-color: var(--accent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  /* Grid items may shrink below their longest line (truncated text, wrapping rows), so a grid never
+     pushes the page wider than the screen. A min-w-* utility still overrides it. */
+  .grid > * {
+    min-width: 0;
+  }
+}
+
+/*
+ * Neumorphism, applied by the shared class patterns every page already uses (so pages need no changes):
+ *   raised   cards / panels (rounded-xl bg-surface), buttons and button-like labels on bg-surface-2
+ *   inset    text fields and selects, segmented-control tracks, meter tracks, pressed buttons
+ *   glow     primary buttons (bg-accent), focused fields, the active page / tab
+ * .neu-raised / .neu-inset / .neu-glow are there for anything that doesn't follow the patterns.
+ */
+@layer components {
+  .neu-raised,
+  .rounded-xl.bg-surface,
+  .rounded-2xl.bg-surface {
+    box-shadow: var(--neu-lg);
+  }
+  .neu-inset {
+    box-shadow: var(--neu-in);
+  }
+  .neu-glow {
+    box-shadow: 0 0 12px var(--glow);
+  }
+  button.bg-surface-2,
+  a.rounded-lg.bg-surface-2,
+  label.rounded-lg.bg-surface-2 {
+    box-shadow: var(--neu-sm);
+  }
+  button.bg-surface-2:not(:disabled):hover,
+  a.rounded-lg.bg-surface-2:hover,
+  label.rounded-lg.bg-surface-2:hover {
+    color: var(--ink);
+    box-shadow: var(--neu-sm), 0 0 0 1px var(--glow-soft);
+  }
+  button.bg-surface-2:not(:disabled):active,
+  button.bg-surface-2[aria-pressed='true'] {
+    box-shadow: var(--neu-in);
+    color: var(--accent);
+  }
+  .bg-accent {
+    box-shadow: var(--neu-sm), 0 0 14px var(--glow);
+  }
+  button.bg-accent:not(:disabled):hover,
+  a.bg-accent:hover {
+    box-shadow: var(--neu-sm), 0 0 20px var(--glow);
+  }
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']),
+  select,
+  textarea {
+    box-shadow: var(--neu-in);
+  }
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']):focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: var(--neu-in), 0 0 10px var(--glow-soft);
+  }
+  /* Segmented controls (a bg-surface-2 track holding the options; the chosen one is raised, in green). */
+  .rounded-lg.bg-surface-2.p-0\.5,
+  .rounded-xl.bg-surface-2.p-0\.5,
+  .rounded-full.bg-surface-2.p-0\.5 {
+    box-shadow: var(--neu-in);
+  }
+  .bg-track {
+    box-shadow: var(--neu-in-sm);
+  }
+}
+
+/*
+ * Tab bars and segmented controls (a bg-surface-2 track holding the options): each option is outlined so
+ * it reads as a tab, and the chosen one is lit: a gem-cyan tint, border and glow. Outside the layers, so
+ * these beat the utilities on the elements.
+ */
+.bg-surface-2.p-0\.5 {
+  gap: 0.25rem;
+  padding: 0.25rem;
+}
+.bg-surface-2.p-0\.5 > :is(a, button) {
+  border: 1px solid var(--border-strong);
+}
+.bg-surface-2.p-0\.5 > :is(a, button):hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+}
+.bg-surface-2 > .bg-surface.shadow-sm {
+  color: var(--accent);
+  font-weight: 600;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  box-shadow: var(--neu-sm), 0 0 12px var(--glow);
+}
+
+/* The main section you're in (sidebar and phone bottom bar): lit, so it's obvious at a glance. */
+.nav-on {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent), 0 0 14px var(--glow-soft);
+}
+
+/* Result-tier badges (Unique Winners): tinted, outlined, readable in both themes. */
+.tier-badge {
+  color: var(--tier);
+  background: color-mix(in srgb, var(--tier) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tier) 60%, transparent);
+}
+.tier-winner {
+  --tier: var(--tier-winner);
+}
+.tier-top4 {
+  --tier: var(--tier-top4);
+}
+.tier-top8 {
+  --tier: var(--tier-top8);
+}
+.tier-top16 {
+  --tier: var(--tier-top16);
+}
+
+/* Gold highlights that read in both themes: a rare pick (Unique Winners), the team a link points at. */
+.rare-pick {
+  box-shadow: inset 0 0 0 1.5px var(--tier-winner);
+  background: color-mix(in srgb, var(--tier-winner) 12%, transparent);
+}
+.team-highlight {
+  border-color: var(--tier-winner);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tier-winner) 45%, transparent), var(--neu-lg);
+}
+
+/* Local-events calendar chips: .ev-chip with --ev set to one of --ev-0..7 (the event's colour). */
+.ev-chip {
+  color: var(--ev);
+  background: color-mix(in srgb, var(--ev) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ev) 55%, transparent);
+}
+
+/* Sideways-scrolling rows (ScrollX): no scrollbar; arrow buttons show instead. */
+.bp-noscrollbar {
+  scrollbar-width: none;
+}
+.bp-noscrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Form controls used by dense editors (calculator). Utilities can still override them. */
+@layer components {
+  .input {
+    box-shadow: var(--neu-in);
+    width: 100%;
+    border-radius: 0.5rem;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--ink);
+    padding: 0.375rem 0.5rem;
+    font-size: 1rem; /* 16px on phones: no zoom on focus */
+  }
+  @media (min-width: 768px) {
+    .input {
+      font-size: 0.875rem;
+    }
+  }
+}
+
+/*
+ * Motion: short and cheap (opacity / transform / stroke only), never delaying input. Charts draw their
+ * lines in data order and pop each point as the line reaches it; cards fade up as they mount; meters
+ * grow from the left; buttons give a quick press. All off for "reduce motion".
+ */
+@keyframes bp-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+@keyframes bp-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+}
+@keyframes bp-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* The Database icon's eyes: a quick shifty look left, right, left, back. */
+@keyframes bp-shifty {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  12%,
+  40% {
+    transform: translateX(-1.6px);
+  }
+  26%,
+  58% {
+    transform: translateX(1.6px);
+  }
+  72% {
+    transform: translateX(-0.8px);
+  }
+}
+@keyframes bp-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+@layer components {
+  .bp-line {
+    stroke-dasharray: 1; /* with pathLength="1": the whole line is one dash */
+    animation: bp-draw 320ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
+  }
+  .bp-dot {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: bp-pop 160ms ease-out both;
+  }
+  .bp-enter {
+    animation: bp-enter 160ms ease-out both;
+  }
+  .bp-shifty {
+    animation: bp-shifty 750ms steps(1, end) both;
+  }
+  .bp-grow {
+    transform-origin: left;
+    animation: bp-grow 280ms cubic-bezier(0.25, 0.8, 0.25, 1) both;
+  }
+  button:not(:disabled),
+  a {
+    transition:
+      background-color 120ms,
+      border-color 120ms,
+      color 120ms,
+      opacity 120ms,
+      transform 80ms;
+  }
+  button:not(:disabled):active {
+    transform: scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Printing (Tools › Prep Sheet, and any page): the page only, black on white, no app frame. */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+  .print-sheet {
+    font-size: 10px;
+  }
+  .print-sheet section {
+    break-inside: avoid;
+    box-shadow: none !important;
+  }
+}

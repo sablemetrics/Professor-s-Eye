@@ -1,0 +1,40 @@
+{
+  "name": "professors-eye",
+  "private": true,
+  "type": "module",
+  "description": "Professor's Eye: record your Pok\u00e9mon Champions matches from the Switch, with a turn-by-turn log, as a desktop app.",
+  "workspaces": [
+    "shared",
+    "server",
+    "web",
+    "app"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "npm run build -w web && npm run build -w app && electron app",
+    "build": "npm run build -w web && npm run build -w app",
+    "dist": "npm run build -w web && npm run dist -w app",
+    "dev": "npm run dev -w web",
+    "sync": "node scripts/sync-sablemetrics.mjs",
+    "test": "vitest run",
+    "test:py": "sim/.venv/bin/python -m sim.tutor.test_match && sim/.venv/bin/python -m sim.tutor.test_tutor && sim/.venv/bin/python -m sim.tutor.test_preview",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "mac-app": "zsh scripts/make-mac-app.sh",
+    "icons": "python3 scripts/import_icons.py",
+    "names": "python3 scripts/export_names.py"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "vitest": "^5.0.5"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "ffmpeg-static@5.3.0": true,
+    "electron-winstaller@5.4.0": true,
+    "electron@45.2.3": true
+  }
+}

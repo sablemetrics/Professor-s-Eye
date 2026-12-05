@@ -1,0 +1,3 @@
+# Professor's Eye's screen reader (sim/tutor): numpy only. ffmpeg comes with the app; OCR is Apple Vision on a
+# Mac (Xcode command-line tools build the helper) and Tesseract on Windows / Linux.
+numpy>=2.0

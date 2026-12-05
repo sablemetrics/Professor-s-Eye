@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Professor's Eye: a purple video camera with a gem-cyan lens and a ruby record light. Rendered to scripts/mac/AppIcon.icns by scripts/make-mac-app.sh. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b1f40"/><stop offset="1" stop-color="#130e1d"/></linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6c4ea6"/><stop offset="1" stop-color="#452f71"/></linearGradient>
+    <radialGradient id="screen" cx="0.5" cy="0.45" r="0.75"><stop offset="0" stop-color="#1f1733"/><stop offset="1" stop-color="#0a0711"/></radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="16" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect id="tile" x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="170" y="330" width="520" height="380" rx="70" fill="url(#body)"/>
+  <path d="M690 470 L854 370 V670 L690 570Z" fill="#452f71"/>
+  <circle cx="430" cy="520" r="130" fill="url(#screen)" stroke="#452f71" stroke-width="20"/>
+  <circle cx="430" cy="520" r="62" fill="#5ce8f2" filter="url(#glow)"/>
+  <circle cx="616" cy="392" r="26" fill="#ff4d94" filter="url(#glow)"/>
+</svg>

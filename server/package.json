@@ -1,0 +1,18 @@
+{
+  "name": "@profeye/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./app": "./src/app.ts",
+    "./paths": "./src/paths.ts"
+  },
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@sablemetrics/shared": "*",
+    "fastify": "^5.12.7"
+  }
+}

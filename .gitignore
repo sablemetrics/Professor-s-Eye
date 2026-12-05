@@ -1,0 +1,14 @@
+node_modules/
+app/dist/
+app/release/
+web/dist/
+data/
+sim/.venv/
+__pycache__/
+sim/tutor/.build/
+*.log
+.DS_Store
+
+# The Mac app (npm run mac-app builds it here)
+/Professor's Eye.app/
+sim/icons/

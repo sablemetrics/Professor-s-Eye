@@ -1,0 +1,17 @@
+{
+  "name": "@sablemetrics/shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./damage": "./src/mechanics/damage.ts",
+    "./dynamic-power": "./src/mechanics/dynamicPower.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@smogon/calc": "0.12.0"
+  }
+}
