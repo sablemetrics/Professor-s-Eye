@@ -80,8 +80,9 @@ export interface DatabaseStatus {
   changes: { added: Record<string, number>; removed: Record<string, number> } | null;
   /** Where the data here came from: downloaded from GitHub, or imported by hand from a downloaded copy. */
   origin: 'github' | 'folder' | null;
-  /** The newest version on GitHub at the last check (nothing downloaded), null before one. */
-  latest: { version: string; publishedAt: string | null } | null;
+  /** The newest version on GitHub at the last check (nothing downloaded), null before one; `notes`: what the publisher
+   * wrote it changes (the commit message's body, Pokedex's release notes), when any. */
+  latest: { version: string; publishedAt: string | null; notes?: string | null } | null;
   /** GitHub has a newer database than the one here (the app offers to update; it never pulls on its own). */
   updateAvailable: boolean;
   /** An update in progress: what it's doing. */
