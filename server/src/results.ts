@@ -102,7 +102,7 @@ export function resultsRoutes(app: FastifyInstance, opts: { dataDir: string; tea
 
   app.get('/api/results', async () => {
     const dir = opts.recordingsDir();
-    let files: string[] = [];
+    let files: string[];
     try {
       files = fs.readdirSync(dir).filter((f) => f.endsWith('.log.json'));
     } catch {

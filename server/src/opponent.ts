@@ -50,7 +50,7 @@ interface TeamFile {
  * imported here), as a paste. A broken or half-synced file is skipped. The Results Log reads them too.
  */
 export function readMyTeams(teamsDir: string): MyTeam[] {
-  let names: string[] = [];
+  let names: string[];
   try {
     names = fs.readdirSync(teamsDir).filter((f) => /^\d+\.json$/.test(f));
   } catch {

@@ -2,7 +2,7 @@
   "name": "professors-eye",
   "private": true,
   "type": "module",
-  "description": "Professor's Eye: record your Pok\u00e9mon Champions matches from the Switch, with a turn-by-turn log, as a desktop app.",
+  "description": "Professor's Eye: record your Pokémon Champions matches from the Switch, with a turn-by-turn log, as a desktop app.",
   "workspaces": [
     "shared",
     "server",
@@ -23,12 +23,18 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "mac-app": "zsh scripts/make-mac-app.sh",
     "icons": "python3 scripts/import_icons.py",
-    "names": "python3 scripts/export_names.py"
+    "names": "python3 scripts/export_names.py",
+    "lint": "eslint .",
+    "check": "npm run typecheck && npm run lint && npm test && npm run test:py"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.5",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^5.0.5"
   },
   "allowScripts": {

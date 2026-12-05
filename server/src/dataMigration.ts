@@ -59,7 +59,7 @@ function teamsFrom(old: string, dex?: Dex): string[] {
   for (const name of ['my-teams.json', 'my-team.json']) {
     const file = path.join(old, name);
     if (!fs.existsSync(file)) continue;
-    let teams: { name?: string; paste?: string }[] = [];
+    let teams: { name?: string; paste?: string }[];
     try {
       const j = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
       teams = Array.isArray(j) ? j : [j as { paste?: string }];
