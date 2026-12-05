@@ -11,6 +11,9 @@ import { useFormat } from '../lib/format';
 import { narrate } from '../lib/turnLog';
 import { Card, Empty } from './ui';
 import { OpponentTeam } from './OpponentTeam';
+import { TurnNotes } from './TurnNotes';
+import { linkTarget } from '../lib/notes';
+import { useRoute } from '../lib/router';
 
 /**
  * The Switch screen and your recorded matches, shared by Learn › Match Recorder (records only: no
@@ -693,7 +696,9 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
   const { format } = useFormat();
   const [importing, setImporting] = useState<string | null>(null);
   const [team, setTeam] = useState('');
-  const [open, setOpen] = useState<string | null>(null);
+  // A note's link opens its recording at its moment (#/tools/viewer?file=…&t=…).
+  const target = linkTarget(useRoute());
+  const [open, setOpen] = useState<string | null>(target?.file ?? null);
   /** The recording whose opponent's team is shown (View Opponent's Team). */
   const [foe, setFoe] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -891,7 +896,9 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                 <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap text-xs text-ink-2">{review.output}</pre>
               )}
               {foe === r.file && <OpponentTeam file={r.file} />}
-              {open === r.file && <Replay rec={r} version={r.modifiedAt + r.reviewed + review?.finishedAt} />}
+              {open === r.file && (
+                <Replay rec={r} version={r.modifiedAt + r.reviewed + review?.finishedAt} startAt={target?.file === r.file ? target.t : undefined} />
+              )}
             </li>
           ))}
         </ul>
@@ -960,7 +967,7 @@ export function PlaybackSpeed({ rate, onRate }: { rate: number; onRate: (r: numb
   );
 }
 
-function Replay({ rec, version }: { rec: TutorRecording; version: string }) {
+function Replay({ rec, version, startAt }: { rec: TutorRecording; version: string; /** Open at this moment (s): a note's link. */ startAt?: number }) {
   const video = useRef<HTMLVideoElement>(null);
   const [rate, setRateState] = useState(savedSpeed);
   const setRate = (r: number) => {
@@ -990,19 +997,25 @@ function Replay({ rec, version }: { rec: TutorRecording; version: string }) {
   // clock seems to run though nothing plays): the highlight stays on the turn being loaded.
   const current = loading ? loading.turn : marks.reduce((c, m, i) => (m.t <= now + LEAD_IN + 0.25 ? i : c), -1);
   const jump = useRef(0); // the latest jump: an older one still waiting gives up
+  const opened = useRef(false); // startAt applied once
 
   /** Jump to a turn without missing its start: pause, seek a moment before it, wait until the browser
    * has really got there and buffered a few seconds ahead (recordings without a seek index, like the
    * browser's WebM, take a while and can land off-target: then seek again), and only then play. */
   const seek = async (i: number) => {
-    const v = video.current;
     const m = marks[i];
-    if (!m || !v) return;
+    if (!m) return;
+    await seekTo(m.t - LEAD_IN, m.turn > 0 ? `Loading turn ${m.turn}…` : m.turn === 0 ? 'Loading the leads…' : 'Loading team preview…', i);
+  };
+  /** Jump to a moment (s), showing `text` and keeping turn `i` highlighted while it loads. */
+  const seekTo = async (at: number, text: string, i: number) => {
+    const v = video.current;
+    if (!v) return;
     const id = ++jump.current;
-    const target = Math.max(0, m.t - LEAD_IN);
+    const target = Math.max(0, at);
     const stale = () => id !== jump.current;
     v.pause();
-    setLoading({ text: m.turn > 0 ? `Loading turn ${m.turn}…` : m.turn === 0 ? 'Loading the leads…' : 'Loading team preview…', turn: i });
+    setLoading({ text, turn: i });
     const deadline = Date.now() + 15_000;
     for (let attempt = 0; attempt < 3 && !stale(); attempt++) {
       v.currentTime = target;
@@ -1034,7 +1047,13 @@ function Replay({ rec, version }: { rec: TutorRecording; version: string }) {
           src={`/api/tutor/recordings/${encodeURIComponent(rec.file)}/video`}
           className="aspect-video w-full rounded-lg bg-black"
           onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)}
-          onLoadedMetadata={applyRate}
+          onLoadedMetadata={() => {
+            applyRate();
+            if (startAt && !opened.current) {
+              opened.current = true;
+              void seekTo(startAt - LEAD_IN, 'Loading your note…', current);
+            }
+          }}
           // The browser's own menu (where it has one) changes it too: keep the buttons in step.
           onRateChange={(e) => {
             const r = e.currentTarget.playbackRate;
@@ -1059,6 +1078,7 @@ function Replay({ rec, version }: { rec: TutorRecording; version: string }) {
         <p className="mt-1 text-xs text-ink-3">Jumping to turns is slow in this file: Compress it for instant jumps.</p>
       )}
       <TurnMarkers marks={marks} current={current} onSeek={(i) => void seek(i)} />
+      <TurnNotes file={rec.file} marks={marks} now={now + LEAD_IN} onSeek={(t) => void seekTo(t - LEAD_IN, 'Loading your note…', current)} />
       {log && <GameLog log={log} />}
     </div>
   );

@@ -14,6 +14,7 @@ import { MatchRecorderPage } from "./pages/MatchRecorderPage";
 import { MatchViewerPage } from "./pages/MatchViewerPage";
 import { TutorPage } from "./pages/TutorPage";
 import { ResultsLogPage } from "./pages/ResultsLogPage";
+import { ReviewPage } from "./pages/ReviewPage";
 
 /** GET /api/profeye (server/src/app.ts ProfEyeStatus). */
 export interface ProfEyeStatus {
@@ -31,6 +32,7 @@ export function pageFor(route: string) {
   if (route.startsWith("/tools/viewer")) return <MatchViewerPage />;
   if (route.startsWith("/tools/tutor")) return <TutorPage />;
   if (route.startsWith("/tools/results")) return <ResultsLogPage />;
+  if (route.startsWith("/tools/review")) return <ReviewPage />;
   return <MatchRecorderPage />;
 }
 

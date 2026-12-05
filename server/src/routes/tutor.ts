@@ -109,6 +109,18 @@ export interface TutorOptions {
 const fromThisMac = (ip: string) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip);
 
 const VIDEO = /\.(mp4|mov|mkv|webm)$/i;
+
+/** The tags a turn note can carry (web/src/lib/notes.ts has the same list, with labels). */
+export const NOTE_TAGS = ['misplay', 'good-read', 'check-calc', 'key-moment'] as const;
+/** A note on a moment of a recording: where (seconds, the turn), what you noted, its tags. */
+export interface TurnNote {
+  id: string;
+  t: number;
+  turn: number | null;
+  text: string;
+  tags: (typeof NOTE_TAGS)[number][];
+  createdAt: string;
+}
 /** A turn up to this long before a recording started still belongs to it (clock differences). */
 const RECORDING_SLACK_S = 5;
 const MAX_OUTPUT = 8192;
@@ -208,6 +220,31 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
   const saveFavorites = (fav: Set<string>) => {
     fs.writeFileSync(`${favPath()}.part`, JSON.stringify([...fav].sort(), null, 1));
     fs.renameSync(`${favPath()}.part`, favPath());
+  };
+  // Your notes on a recording's turns (notes.json in the save folder), by the recording's name without its extension, so
+  // compressing (a new .mp4) keeps them; a rename moves them (nameAfter), a delete drops them.
+  const notesPath = () => path.join(dir, 'notes.json');
+  const noteKey = (file: string) => file.replace(VIDEO, '');
+  const allNotes = (): Record<string, TurnNote[]> => {
+    try {
+      const j = JSON.parse(fs.readFileSync(notesPath(), 'utf8')) as unknown;
+      return j && typeof j === 'object' && !Array.isArray(j) ? (j as Record<string, TurnNote[]>) : {};
+    } catch {
+      return {};
+    }
+  };
+  const saveNotes = (all: Record<string, TurnNote[]>) => {
+    for (const k of Object.keys(all)) if (!all[k]!.length) delete all[k];
+    fs.writeFileSync(`${notesPath()}.part`, JSON.stringify(all, null, 1));
+    fs.renameSync(`${notesPath()}.part`, notesPath());
+  };
+  const moveNotes = (from: string, to: string | null) => {
+    const all = allNotes();
+    const k = noteKey(from);
+    if (!all[k]) return;
+    if (to) all[noteKey(to)] = [...(all[noteKey(to)] ?? []), ...all[k]!];
+    delete all[k];
+    saveNotes(all);
   };
   const recordings = (): TutorRecording[] => {
     const fav = favorites();
@@ -422,6 +459,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     if (fs.existsSync(logPath(file))) fs.renameSync(logPath(file), logPath(to));
     const fav = favorites();
     if (fav.delete(file)) saveFavorites(fav.add(to));
+    moveNotes(file, to);
     return to;
   };
   /** Compress a recording to HEVC .mp4 (queued, one at a time); the original is replaced on success. */
@@ -760,6 +798,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     fs.rmSync(logPath(file), { force: true });
     const fav = favorites();
     if (fav.delete(file)) saveFavorites(fav);
+    moveNotes(file, null);
     return reply.code(204).send();
   });
 
@@ -772,4 +811,56 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       return reply.code(404).send({ error: 'no_log', message: 'This recording hasn’t been logged yet.' });
     }
   });
+
+  // ── Turn notes: your notes on moments of a recording, and the review list of every note ──
+  app.get('/api/tutor/notes', async () => {
+    const all = allNotes();
+    const notes = recordings().flatMap((r) => (all[noteKey(r.file)] ?? []).map((n) => ({ ...n, file: r.file, opponent: r.opponent ?? null, result: r.result ?? null })));
+    return { notes: notes.sort((a, b) => b.createdAt.localeCompare(a.createdAt)) };
+  });
+  app.get<{ Params: { file: string } }>('/api/tutor/recordings/:file/notes', async (req, reply) => {
+    const file = recording(req.params.file);
+    if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
+    return { notes: (allNotes()[noteKey(file)] ?? []).sort((a, b) => a.t - b.t) };
+  });
+  app.put<{ Params: { file: string }; Body: { notes: TurnNote[] } }>(
+    '/api/tutor/recordings/:file/notes',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['notes'],
+          additionalProperties: false,
+          properties: {
+            notes: {
+              type: 'array',
+              maxItems: 500,
+              items: {
+                type: 'object',
+                required: ['id', 't', 'text', 'tags', 'createdAt'],
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', maxLength: 40 },
+                  t: { type: 'number', minimum: 0 },
+                  turn: { type: ['integer', 'null'] },
+                  text: { type: 'string', maxLength: 2000 },
+                  tags: { type: 'array', maxItems: 8, items: { type: 'string', enum: [...NOTE_TAGS] } },
+                  createdAt: { type: 'string', maxLength: 40 },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      const file = recording(req.params.file);
+      if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
+      const all = allNotes();
+      all[noteKey(file)] = req.body.notes.map((n) => ({ ...n, turn: n.turn ?? null, text: n.text.trim() })).sort((a, b) => a.t - b.t);
+      saveNotes(all);
+      return { notes: all[noteKey(file)] ?? [] };
+    },
+  );
+
 }

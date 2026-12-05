@@ -50,6 +50,7 @@ The page is already the whole UI and works at phone width; what changes on a pho
 
 _Newest first._
 
+- **2026-12-05: Turn notes and the Review tab.** Under the player in Match Viewer, add a note at the current moment with tags (Misplay, Good read, Check the calc, Key moment); jump to, edit or remove any (`components/TurnNotes.tsx`). Notes are kept in `notes.json` in the recordings folder, by the recording's name without its extension (compressing keeps them, a rename moves them, a delete drops them; `GET /api/tutor/notes`, `GET|PUT /api/tutor/recordings/:file/notes`). The new Review tab (`pages/ReviewPage.tsx`) lists every note, newest first, filtered by tag or words, each linking to its recording at that moment (`#/tools/viewer?file=…&t=…`). Tests `server/test/notes.test.ts`, `web/test/notes.test.ts`.
 - **2026-12-05: First public release.** Match Recorder (Record, Auto-record from team preview to the
   result with turn markers, Streamer Mode), Match Viewer (playback with turn markers, the turn log, search,
   favourites, compress, import a video), the screen reader (Apple Vision on macOS, Tesseract on Windows /

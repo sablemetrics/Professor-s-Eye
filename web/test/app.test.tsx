@@ -3,6 +3,7 @@ import { pageFor, statusText, type ProfEyeStatus } from '../src/App';
 import { MatchRecorderPage } from '../src/pages/MatchRecorderPage';
 import { MatchViewerPage } from '../src/pages/MatchViewerPage';
 import { TutorPage } from '../src/pages/TutorPage';
+import { ReviewPage } from '../src/pages/ReviewPage';
 import { TOOLS } from '../src/components/ToolsTabs';
 
 const S: ProfEyeStatus = {
@@ -21,7 +22,8 @@ describe("Professor's Eye’s shell", () => {
     expect(pageFor('/tools/recorder').type).toBe(MatchRecorderPage);
     expect(pageFor('/tools/viewer').type).toBe(MatchViewerPage);
     expect(pageFor('/tools/tutor').type).toBe(TutorPage);
-    expect(TOOLS.map((t) => t.path)).toEqual(['/tools/recorder', '/tools/tutor', '/tools/viewer', '/tools/results']);
+    expect(TOOLS.map((t) => t.path)).toEqual(['/tools/recorder', '/tools/tutor', '/tools/viewer', '/tools/review', '/tools/results']);
+    expect(pageFor('/tools/review').type).toBe(ReviewPage);
   });
 
   it('says what it can do on this computer', () => {
