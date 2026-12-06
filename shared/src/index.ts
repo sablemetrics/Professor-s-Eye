@@ -20,6 +20,8 @@ export * from './mechanics/moveTargets';
 export * from './mechanics/targetKind';
 export * from './mechanics/allyFire';
 export * from './mechanics/allyTech';
+export * from './mechanics/reactionTable';
+export * from './mechanics/reactionTypes';
 export * from './settings';
 export * from './dataSources';
 export * from './fieldEffects';

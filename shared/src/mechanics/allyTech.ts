@@ -2,6 +2,8 @@ import type { PokemonType, StatKey, StatTable } from '../types';
 import { attackMultiplier } from './resist';
 import { calcStat } from './stats';
 import { targetKind } from './targetKind';
+import { ABILITY_FLAGS, REACTIONS } from './reactionTable';
+import type { GenReaction } from './reactionTypes';
 
 /**
  * Ally techs: a move one Pokémon uses on purpose so its partner gains (Meta › Tech, Deep Interaction Search, the Team
@@ -28,7 +30,7 @@ import { targetKind } from './targetKind';
  * knock the partner out is no tech. Pure, no database: the server loads the Pokémon (server/src/analysis/allyTech.ts).
  */
 
-export type TechKind = 'hit' | 'stats' | 'faint' | 'ability' | 'copy';
+export type TechKind = 'hit' | 'stats' | 'faint' | 'ability' | 'copy' | 'foe' | 'self';
 
 export interface TechMove {
   name: string;
@@ -64,6 +66,11 @@ export interface TechContext {
   commander?: boolean;
   /** Pokémon brought (Beat Up hits once per healthy one). */
   brought?: number;
+  /**
+   * What the format's opponents do (server: their usage): the share of teams with an Intimidate user, and of their
+   * attacks physical, special and of each type. Self techs (drawing attacks, answering Intimidate) are weighed by it.
+   */
+  meta?: { intimidate: number; physical: number; special: number; byType: Record<string, number> };
 }
 
 export interface Tech {
@@ -79,6 +86,10 @@ export interface Tech {
   gain: number;
   /** Estimated % of the partner's HP the move takes (0 when it takes none). */
   damage: number;
+  /** The partner's own move it needs (the setup move Simple Beam doubles or Psych Up copies). */
+  allyMove?: string | null;
+  /** The stat stages it leaves the Pokémon it helps with (the partner; the user for a self tech), when it changes them. */
+  changes?: Partial<Record<StatKey, number>>;
   /** The pieces it needs, for matching teams and applying it: the user's move (and ability), the partner's ability / item. */
   pieces: { who: 'user' | 'ally'; kind: 'move' | 'ability' | 'item'; name: string }[];
 }
@@ -135,6 +146,8 @@ const UNCOPYABLE = new Set([
   'Gulp Missile', 'Neutralizing Gas', 'Hunger Switch', 'Commander', 'Protosynthesis', 'Quark Drive', 'Zero to Hero', 'Tera Shift',
   'Poison Puppeteer', 'As One (Glastrier)', 'As One (Spectrier)',
 ]);
+/** An ability flag from Showdown (reactionTable ABILITY_FLAGS): noreceiver, failskillswap, noentrain, failroleplay. */
+const flagged = (ability: string | null | undefined, flag: string) => !!ability && (ABILITY_FLAGS[ability] ?? []).includes(flag);
 /** Abilities worth taking away from a Pokémon (what losing them is worth). */
 const BAD: Record<string, number> = { Truant: 0.9, 'Slow Start': 0.9, Defeatist: 0.5, Klutz: 0.3, Stall: 0.3 };
 /** What having an ability is worth to this Pokémon, once in battle (entry effects like Intimidate count nothing). */
@@ -154,39 +167,17 @@ export function abilityValue(ability: string | null | undefined, p: TechMon): nu
   return table[ability] ?? 0.1;
 }
 
-// ── hit: an attack into the partner's ability or item ──────────────────────────
+// ── reactions: read from Showdown's code (reactionTable.ts) ────────────────────
 
-/** Abilities a hit triggers: `absorbs` takes no damage. Stat changes are per hit unless `once`. */
-const ABILITY_HIT: Record<string, { types?: string[]; flag?: string; crit?: boolean; physical?: boolean; changes?: Partial<Record<StatKey, number>>; once?: boolean; heal?: boolean; what?: string; absorbs?: boolean }> = {
-  'Storm Drain': { types: ['Water'], changes: { spa: 1 }, once: true, absorbs: true },
-  'Lightning Rod': { types: ['Electric'], changes: { spa: 1 }, once: true, absorbs: true },
-  'Motor Drive': { types: ['Electric'], changes: { spe: 1 }, once: true, absorbs: true },
-  'Sap Sipper': { types: ['Grass'], changes: { atk: 1 }, once: true, absorbs: true },
-  'Well-Baked Body': { types: ['Fire'], changes: { def: 2 }, once: true, absorbs: true },
-  'Wind Rider': { flag: 'wind', changes: { atk: 1 }, once: true, absorbs: true },
-  'Flash Fire': { types: ['Fire'], what: 'its Fire attacks powered up', once: true, absorbs: true },
-  'Water Absorb': { types: ['Water'], heal: true, absorbs: true },
-  'Dry Skin': { types: ['Water'], heal: true, absorbs: true },
-  'Volt Absorb': { types: ['Electric'], heal: true, absorbs: true },
-  'Earth Eater': { types: ['Ground'], heal: true, absorbs: true },
-  Justified: { types: ['Dark'], changes: { atk: 1 } },
-  'Water Compaction': { types: ['Water'], changes: { def: 2 } },
-  'Thermal Exchange': { types: ['Fire'], changes: { atk: 1 } },
-  'Steam Engine': { types: ['Water', 'Fire'], changes: { spe: 6 }, once: true },
-  Rattled: { types: ['Bug', 'Dark', 'Ghost'], changes: { spe: 1 } },
-  'Anger Point': { crit: true, changes: { atk: 12 }, once: true },
-  'Weak Armor': { physical: true, changes: { def: -1, spe: 2 } },
-  Stamina: { changes: { def: 1 } },
-};
-/** Items a hit triggers (Weakness Policy: a super-effective one), once. */
-const ITEM_HIT: Record<string, { types?: string[]; superEffective?: boolean; physical?: boolean; special?: boolean; changes: Partial<Record<StatKey, number>> }> = {
-  'Weakness Policy': { superEffective: true, changes: { atk: 2, spa: 2 } },
-  'Absorb Bulb': { types: ['Water'], changes: { spa: 1 } },
-  'Cell Battery': { types: ['Electric'], changes: { atk: 1 } },
-  'Luminous Moss': { types: ['Water'], changes: { spd: 1 } },
-  Snowball: { types: ['Ice'], changes: { atk: 1 } },
-  'Kee Berry': { physical: true, changes: { def: 1 } },
-  'Maranga Berry': { special: true, changes: { spd: 1 } },
+const reactionsOf = (name: string | null | undefined, on: GenReaction['on']) => (name ? REACTIONS.filter((r) => r.name === name && r.on === on && !r.conditional) : []);
+const has = (name: string | null | undefined, on: GenReaction['on']) => reactionsOf(name, on).length > 0;
+const toStats = (b: Record<string, number> | undefined): Partial<Record<StatKey, number>> => {
+  const out: Partial<Record<StatKey, number>> = {};
+  for (const [k, n] of Object.entries(b ?? {})) {
+    const s = statOf(k);
+    if (s) out[s] = n;
+  }
+  return out;
 };
 const addChanges = (a: Partial<Record<StatKey, number>>, b: Partial<Record<StatKey, number>>, times = 1) => {
   const out = { ...a };
@@ -213,85 +204,113 @@ export function estimateDamage(user: TechMon, userAbility: string | null, move: 
   return Math.round(((per * hits) / calcStat('hp', ally.stats.hp)) * 100);
 }
 
-function hitReactions(user: TechMon, userAbility: string | null, move: TechMove, ally: TechMon, ability: string | null, item: string | null, brought: number) {
+/**
+ * Stat drops on a Pokémon, through its ability and item: blocked (Clear Body, Mirror Armor), turned around (Contrary),
+ * doubled (Simple), answered (Defiant, Competitive: only when a foe caused them), Intimidate's own answers (Rattled,
+ * Guard Dog in place of the drop, Adrenaline Orb), reset (White Herb). `parts`: what of its own took part.
+ */
+export function dropOutcome(ability: string | null, item: string | null, drops: Partial<Record<StatKey, number>>, opts: { fromFoe: boolean; intimidate?: boolean; lowered?: number }) {
+  let changes: Partial<Record<StatKey, number>> = { ...drops };
+  const parts: string[] = [];
+  const any = Object.values(drops).some((n) => n < 0) || (opts.lowered ?? 0) > 0;
+  if (!any) return { changes, parts };
+  if (has(ability, 'block') || has(ability, 'reflect')) return { changes: {}, parts: [ability!] };
+  if (opts.intimidate)
+    for (const who of [ability, item])
+      for (const r of reactionsOf(who, 'intimidate')) {
+        if (r.replaces) changes = {};
+        changes = addChanges(changes, toStats(r.boosts));
+        if (!parts.includes(who!)) parts.push(who!);
+      }
+  if (has(ability, 'invert')) {
+    changes = Object.fromEntries(Object.entries(changes).map(([k, n]) => [k, -n]));
+    parts.push(ability!);
+  }
+  if (has(ability, 'double')) changes = Object.fromEntries(Object.entries(changes).map(([k, n]) => [k, Math.max(-6, Math.min(6, n * 2))]));
+  for (const r of reactionsOf(ability, 'drop'))
+    if (opts.fromFoe || !r.foeOnly) {
+      changes = addChanges(changes, toStats(r.boosts));
+      parts.push(ability!);
+    }
+  if (has(item, 'resetDrops') && Object.values(changes).some((n) => n < 0)) {
+    for (const k of Object.keys(changes) as StatKey[]) if ((changes[k] ?? 0) < 0) changes[k] = 0;
+    parts.push(item!);
+  }
+  return { changes, parts };
+}
+
+/** What a Pokémon's ability or item does when an attack hits it (or would): absorbs, per-hit boosts, Weakness Policy. */
+function hitReactions(user: TechMon, userAbility: string | null, move: TechMove, ally: TechMon, ability: string | null, item: string | null, brought: number, fromFoe = false) {
   const hits = hitsOf(move, brought);
-  const ab = ability ? ABILITY_HIT[ability] : undefined;
-  const abTriggers = !!ab && (ab.types ? ab.types.includes(move.type) : ab.flag ? !!move.flags?.includes(ab.flag) : ab.crit ? alwaysCrits(move) : ab.physical ? move.category === 'physical' : true);
   let changes: Partial<Record<StatKey, number>> = {};
   const parts: string[] = [];
   let heal = false;
-  if (abTriggers && ab) {
-    if (ab.changes) changes = addChanges(changes, ab.changes, ab.once ? 1 : hits);
-    if (ab.heal) heal = true;
-    parts.push(ab.what ? `${ability}: ${ab.what}` : heal ? `${ability}: it heals instead` : `${ability}`);
-    if (ab.absorbs) return { changes, parts, heal, absorbs: true, damage: 0, triggered: ability ?? '', mult: 0 };
-  }
+  // Absorbing abilities: no damage, their own effect (Flash Fire: its Fire attacks powered up).
+  for (const r of reactionsOf(ability, 'absorb'))
+    if (r.types ? r.types.includes(move.type) : !!r.flag && !!move.flags?.includes(r.flag)) {
+      if (!r.boosts && !r.heal && ability !== 'Flash Fire') return null; // an immunity, nothing gained (Soundproof)
+      changes = toStats(r.boosts);
+      heal = !!r.heal;
+      parts.push(ability === 'Flash Fire' ? `${ability}: its Fire attacks powered up` : heal ? `${ability}: it heals instead` : ability!);
+      return { changes, parts, heal, absorbs: true, damage: 0, triggered: ability ?? '', mult: 0 };
+    }
   const mult = attackMultiplier({ name: move.name, type: move.type as PokemonType, flags: move.flags }, ally.types, ability).mult;
   if (!mult) return null;
-  const it = item ? ITEM_HIT[item] : undefined;
-  const itTriggers = !!it && (it.superEffective ? mult >= 2 : it.types ? it.types.includes(move.type) : it.physical ? move.category === 'physical' : it.special ? move.category === 'special' : false);
-  if (itTriggers && it) {
-    changes = addChanges(changes, it.changes);
-    parts.push(item!);
-  }
-  // A sure stat drop the attack causes (Mud-Slap's accuracy, Icy Wind's Speed): Defiant / Competitive answer it.
+  const category = move.category === 'physical' ? 'Physical' : 'Special';
+  const triggers = (r: GenReaction) =>
+    (!r.types || r.types.includes(move.type)) && (!r.category || r.category === category) && (!r.crit || alwaysCrits(move)) && (!r.superEffective || mult >= 2);
+  let abTriggers = false;
+  let itTriggers = false;
+  for (const r of reactionsOf(ability, 'hit'))
+    if (triggers(r)) {
+      changes = addChanges(changes, toStats(r.boosts), r.perHit ? hits : 1);
+      abTriggers = true;
+    }
+  for (const r of reactionsOf(item, 'hit'))
+    if (triggers(r)) {
+      changes = addChanges(changes, toStats(r.boosts));
+      itTriggers = true;
+    }
+  if (abTriggers) parts.push(ability!);
+  if (itTriggers) parts.push(item!);
+  // A sure stat drop the attack causes (Mud-Slap's accuracy, Icy Wind's Speed), through its ability and item.
+  // Only drops: no attack raises its target's stats (the data has filed a few user boosts as the target's).
   if ((move.statChance ?? 0) >= 100) {
-    // Only drops: no attack raises its target's stats (the data files a few user boosts, like Trailblaze's, as the target's).
-    const drops = { ...move, ailment: null, statChanges: (move.statChanges ?? []).filter((c) => c.stage < 0) };
-    const side = statMoveOutcome(drops, ally, ability, item, true);
-    if (side) {
-      changes = addChanges(changes, side.changes);
-      for (const x of side.parts) if (!parts.includes(x)) parts.push(x);
-    } else {
-      for (const c of drops.statChanges.filter((x) => x.who === 'target')) {
-        const k = statOf(c.stat);
-        if (k) changes = addChanges(changes, { [k]: c.stage });
-      }
+    const raw = (move.statChanges ?? []).filter((c) => c.who === 'target' && c.stage < 0);
+    if (raw.length) {
+      const d = dropOutcome(ability, item, toStats(Object.fromEntries(raw.map((c) => [c.stat, c.stage]))), { fromFoe, lowered: raw.length });
+      changes = addChanges(changes, d.changes);
+      for (const x of d.parts) if (!parts.includes(x)) parts.push(x);
     }
   }
   if (!parts.length) return null;
-  return { changes, parts, heal, absorbs: false, damage: estimateDamage(user, userAbility, move, ally, ability, brought), triggered: [abTriggers ? ability : null, itTriggers ? item : null].filter(Boolean).join(' and '), mult };
+  return { changes, parts, heal, absorbs: false, damage: estimateDamage(user, userAbility, move, ally, ability, brought), triggered: parts.join(' and '), mult };
 }
 
 // ── stats: a stat-changing move aimed at the partner ───────────────────────────
 
-function statMoveOutcome(move: TechMove, ally: TechMon, ability: string | null, item: string | null, sideEffect = false) {
+function statMoveOutcome(move: TechMove, ally: TechMon, ability: string | null, item: string | null) {
   const raw = (move.statChanges ?? []).filter((c) => c.who === 'target');
-  if (sideEffect && !raw.length) return null;
   if (!raw.length && !move.ailment) return null;
-  let changes: Partial<Record<StatKey, number>> = {};
-  const contrary = ability === 'Contrary';
-  let drops = 0;
-  for (const c of raw) {
-    const k = statOf(c.stat); // null for accuracy and evasion: they count as drops but aren't valued
-    const n = contrary ? -c.stage : c.stage;
-    if (n < 0) {
-      if (ability === 'Clear Body' || ability === 'White Smoke' || ability === 'Full Metal Body' || ability === 'Mirror Armor') continue;
-      drops++;
-    }
-    if (k) changes = addChanges(changes, { [k]: n });
-  }
-  const parts: string[] = [];
-  if (drops && ability === 'Defiant') {
-    changes = addChanges(changes, { atk: 2 }, drops);
-    parts.push('Defiant');
-  }
-  if (drops && ability === 'Competitive') {
-    changes = addChanges(changes, { spa: 2 }, drops);
-    parts.push('Competitive');
-  }
-  if (contrary && raw.length) parts.push('Contrary');
-  if (drops && item === 'White Herb') {
-    for (const k of Object.keys(changes) as StatKey[]) if ((changes[k] ?? 0) < 0) changes[k] = 0;
-    parts.push('White Herb');
-  }
+  const all = toStats(Object.fromEntries(raw.map((c) => [c.stat, c.stage])));
+  const ups = Object.fromEntries(Object.entries(all).filter(([, n]) => n > 0)) as Partial<Record<StatKey, number>>;
+  const downs = Object.fromEntries(Object.entries(all).filter(([, n]) => n < 0)) as Partial<Record<StatKey, number>>;
+  // The partner's own side caused it: Defiant and Competitive don't answer (Showdown: `target.isAlly(source)`).
+  const d = dropOutcome(ability, item, downs, { fromFoe: false, lowered: raw.filter((c) => c.stage < 0).length });
+  let changes = addChanges(d.changes, has(ability, 'invert') ? Object.fromEntries(Object.entries(ups).map(([k, n]) => [k, -n])) : has(ability, 'double') ? Object.fromEntries(Object.entries(ups).map(([k, n]) => [k, n * 2])) : ups);
+  const parts = [...d.parts];
+  if (Object.keys(ups).length && (has(ability, 'invert') || has(ability, 'double')) && !parts.includes(ability!)) parts.push(ability!);
   // Swagger, Flatter: confusion, unless its ability or berry stops it.
   let confused = move.ailment === 'confuse';
-  if (confused && (ability === 'Own Tempo' || item === 'Persim Berry' || item === 'Lum Berry')) {
-    confused = false;
-    parts.push(ability === 'Own Tempo' ? 'Own Tempo' : item!);
-  }
+  if (confused)
+    for (const who of [ability, item])
+      if (has(who, 'confusion')) {
+        confused = false;
+        parts.push(who!);
+        break;
+      }
   if (!parts.length) return null; // nothing of the partner's changes it: plain support, not a tech
+  changes = Object.fromEntries(Object.entries(changes).filter(([, n]) => n));
   return { changes, parts, confused };
 }
 
@@ -352,6 +371,11 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
   const userAbilities = user.abilities.length ? user.abilities : [null];
   const allyAbilities = ally.abilities.length ? ally.abilities : [null];
   const allyItems = ally.items.length ? ally.items : [null];
+  // Only items that can react to what each kind of tech does (a search tries every pair: no wasted combinations).
+  const itemsFor = (...on: GenReaction['on'][]) => allyItems.filter((i) => i === null || on.some((o) => has(i, o)));
+  const hitItems = itemsFor('hit', 'resetDrops');
+  const statItems = itemsFor('confusion', 'resetDrops');
+  const foeItems = itemsFor('intimidate', 'resetDrops');
   const commanded = ally.slug === 'dondozo' && !!ctx.commander;
   const tech = (t: Omit<Tech, 'user' | 'ally'>) => out.push({ ...t, user: user.slug, ally: ally.slug, gain: Math.round(t.gain * 100) / 100 });
 
@@ -362,9 +386,9 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
     const where = reach(m)!;
     for (const ua of SELF_KO_MOVES.has(m.name) ? userAbilities : [userAbilities.reduce((a, b) => ((b === 'Huge Power' || b === 'Pure Power') ? b : a), userAbilities[0] ?? null)]) {
       for (const ab of allyAbilities)
-        for (const it of allyItems) {
+        for (const it of hitItems) {
           const r = hitReactions(user, ua, m, ally, ab, it, brought);
-          const receives = SELF_KO_MOVES.has(m.name) && (ab === 'Receiver' || ab === 'Power of Alchemy') && ua && !UNCOPYABLE.has(ua) ? abilityValue(ua, ally) : 0;
+          const receives = SELF_KO_MOVES.has(m.name) && has(ab, 'receive') && ua && !UNCOPYABLE.has(ua) && !flagged(ua, 'noreceiver') ? abilityValue(ua, ally) : 0;
           if (!r && !receives) continue;
           const damage = r?.damage ?? (SELF_KO_SPREAD.has(m.name) ? estimateDamage(user, ua, m, ally, ab, brought) : 0);
           if (damage >= 95) continue; // it would knock the partner out
@@ -384,6 +408,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
             summary: `${user.name}'s ${m.name} ${bits.join('; then ')}`,
             gain,
             damage,
+            ...(r ? { changes: r.changes } : {}),
             pieces: [],
           });
         }
@@ -393,8 +418,8 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
   // faint without hitting the partner (Memento, Healing Wish, Final Gambit at a foe)
   for (const m of user.moves.filter((x) => SELF_KO_MOVES.has(x.name) && !SELF_KO_SPREAD.has(x.name)))
     for (const ua of userAbilities)
-      for (const ab of allyAbilities.filter((a) => a === 'Receiver' || a === 'Power of Alchemy')) {
-        if (!ua || UNCOPYABLE.has(ua)) continue;
+      for (const ab of allyAbilities.filter((a) => has(a, 'receive'))) {
+        if (!ua || UNCOPYABLE.has(ua) || flagged(ua, 'noreceiver')) continue;
         const gain = abilityValue(ua, ally);
         if (gain <= 0.05) continue;
         tech({ kind: 'faint', move: m.name, userAbility: ua, allyAbility: ab, allyItem: null, summary: `${user.name} uses ${m.name} and faints; ${ab} gives ${ally.name} ${ua}`, gain, damage: 0, pieces: [] });
@@ -403,7 +428,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
   // stats: aimed at the partner
   for (const m of user.moves.filter((x) => x.category === 'status' && targetKind(x.target, x.category) === 'one-foe'))
     for (const ab of allyAbilities)
-      for (const it of allyItems) {
+      for (const it of statItems) {
         const o = statMoveOutcome(m, ally, ab, it);
         if (!o || o.confused) continue;
         const gain = statsValue(ally, o.changes);
@@ -412,21 +437,21 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
           kind: 'stats', move: m.name, userAbility: null,
           allyAbility: o.parts.includes(ab ?? '\u0000') ? ab : null, allyItem: o.parts.includes(it ?? '\u0000') ? it : null,
           summary: `${user.name}'s ${m.name} on ${ally.name} with ${o.parts.join(' and ')}: ${describe(o.changes)}`,
-          gain, damage: 0, pieces: [],
+          gain, damage: 0, changes: o.changes, pieces: [],
         });
       }
 
   // ability: changing the partner's
-  const has = (n: string) => user.moves.find((m) => m.name === n);
+  const hasMove = (n: string) => user.moves.find((m) => m.name === n);
   for (const ab of allyAbilities) {
     const lost = abilityValue(ab, ally);
-    const simple = has('Simple Beam');
+    const simple = hasMove('Simple Beam');
     if (simple && ab !== 'Simple' && !(ab && UNCOPYABLE.has(ab) && ab !== 'Commander')) {
-      const sources: { gain: number; text: string; item?: string }[] = [];
+      const sources: { gain: number; text: string; item?: string; move?: string }[] = [];
       if (commanded) sources.push({ gain: statsValue(ally, double(COMMANDED)) - statsValue(ally, COMMANDED) + 0.4, text: `when Tatsugiri commands it, +4 to every stat instead of +2` });
       for (const s of SETUP_SOURCES(ally)) {
         const ch = selfBoost(s);
-        sources.push({ gain: statsValue(ally, double(ch)) - statsValue(ally, ch), text: `${s.name} gives ${describe(double(ch))}` });
+        sources.push({ gain: statsValue(ally, double(ch)) - statsValue(ally, ch), text: `${s.name} gives ${describe(double(ch))}`, move: s.name });
       }
       for (const it of allyItems.filter((x) => x === 'Weakness Policy'))
         sources.push({ gain: statsValue(ally, { atk: 4, spa: 4 }) - statsValue(ally, { atk: 2, spa: 2 }), text: 'Weakness Policy gives +4 Attack and Sp. Atk', item: it! });
@@ -434,31 +459,54 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
       if (best) {
         const gain = best.gain - Math.max(0, lost);
         if (gain > 0.1)
-          tech({ kind: 'ability', move: 'Simple Beam', userAbility: null, allyAbility: null, allyItem: best.item ?? null, summary: `${user.name}'s Simple Beam makes ${ally.name} Simple: ${best.text}`, gain, damage: 0, pieces: [] });
+          tech({ kind: 'ability', move: 'Simple Beam', userAbility: null, allyAbility: null, allyItem: best.item ?? null, allyMove: best.move ?? null, summary: `${user.name}'s Simple Beam makes ${ally.name} Simple: ${best.text}`, gain, damage: 0, pieces: [] });
       }
     }
     for (const ua of userAbilities) {
       if (!ua || UNCOPYABLE.has(ua)) continue;
-      if (has('Entrainment') && ab !== ua) {
+      if (hasMove('Entrainment') && ab !== ua && !flagged(ua, 'noentrain')) {
         const gain = abilityValue(ua, ally) - lost;
         if (gain > 0.3) tech({ kind: 'ability', move: 'Entrainment', userAbility: ua, allyAbility: ab, allyItem: null, summary: `${user.name}'s Entrainment gives ${ally.name} ${ua}${ab && ab in BAD ? ` in place of ${ab}` : ''}`, gain, damage: 0, pieces: [] });
       }
-      if (has('Skill Swap') && ab && !UNCOPYABLE.has(ab) && ab !== ua) {
+      if (hasMove('Skill Swap') && ab && !UNCOPYABLE.has(ab) && ab !== ua && !flagged(ua, 'failskillswap') && !flagged(ab, 'failskillswap')) {
         const gain = abilityValue(ua, ally) - lost + (abilityValue(ab, user) - abilityValue(ua, user)) * 0.5;
         if (gain > 0.3) tech({ kind: 'ability', move: 'Skill Swap', userAbility: ua, allyAbility: ab, allyItem: null, summary: `${user.name}'s Skill Swap gives ${ally.name} ${ua} and takes ${ab}`, gain, damage: 0, pieces: [] });
       }
     }
     if (ab && ab in BAD)
       for (const n of ['Gastro Acid', 'Worry Seed', 'Simple Beam'] as const)
-        if (has(n)) tech({ kind: 'ability', move: n, userAbility: null, allyAbility: ab, allyItem: null, summary: `${user.name}'s ${n} takes ${ally.name}'s ${ab} away`, gain: BAD[ab]!, damage: 0, pieces: [] });
+        if (hasMove(n)) tech({ kind: 'ability', move: n, userAbility: null, allyAbility: ab, allyItem: null, summary: `${user.name}'s ${n} takes ${ally.name}'s ${ab} away`, gain: BAD[ab]!, damage: 0, pieces: [] });
   }
 
   // copy: Psych Up the partner's raised stats
-  if (has('Psych Up')) {
-    const sources = [...(commanded ? [{ ch: COMMANDED, text: "a commanded Dondozo's +2 to every stat" }] : []), ...SETUP_SOURCES(ally).map((s) => ({ ch: selfBoost(s), text: `${ally.name}'s ${s.name}` }))];
+  if (hasMove('Psych Up')) {
+    const sources = [...(commanded ? [{ ch: COMMANDED, text: "a commanded Dondozo's +2 to every stat", move: null as string | null }] : []), ...SETUP_SOURCES(ally).map((s) => ({ ch: selfBoost(s), text: `${ally.name}'s ${s.name}`, move: s.name as string | null }))];
     const best = sources.map((s) => ({ ...s, gain: statsValue(user, s.ch) })).sort((a, b) => b.gain - a.gain)[0];
     if (best && best.gain > 0.2)
-      tech({ kind: 'copy', move: 'Psych Up', userAbility: null, allyAbility: null, allyItem: null, summary: `${user.name}'s Psych Up copies ${best.text}: ${describe(best.ch)}`, gain: best.gain * 0.6, damage: 0, pieces: [] });
+      tech({ kind: 'copy', move: 'Psych Up', userAbility: null, allyAbility: null, allyItem: null, allyMove: best.move, summary: `${user.name}'s Psych Up copies ${best.text}: ${describe(best.ch)}`, gain: best.gain * 0.6, damage: 0, changes: best.ch, pieces: [] });
+  }
+
+  // foe: the user gives a foe its entry ability (Skill Swap, Entrainment), which then works against the user's own side:
+  // Intimidate on a foe Intimidates the partner, into its Defiant, Competitive, Rattled, Guard Dog or Adrenaline Orb.
+  for (const n of ['Skill Swap', 'Entrainment'] as const) {
+    if (!hasMove(n)) continue;
+    for (const ua of userAbilities) {
+      const entry = reactionsOf(ua, 'entry')[0];
+      if (!ua || !entry || flagged(ua, n === 'Skill Swap' ? 'failskillswap' : 'noentrain')) continue;
+      const drops = toStats(entry.boosts);
+      for (const ab of allyAbilities)
+        for (const it of foeItems) {
+          const o = dropOutcome(ab, it, drops, { fromFoe: true, intimidate: ua === 'Intimidate', lowered: Object.keys(drops).length });
+          if (!o.parts.length) continue;
+          const gain = statsValue(ally, o.changes) - statsValue(user, drops) * 0.3; // the user is caught by it too
+          if (gain <= 0.15) continue;
+          tech({
+            kind: 'foe', move: n, userAbility: ua, allyAbility: o.parts.includes(ab ?? '\u0000') ? ab : null, allyItem: o.parts.includes(it ?? '\u0000') ? it : null,
+            summary: `${user.name}'s ${n} gives a foe ${ua}, which then hits ${ally.name}: ${o.parts.join(' and ')} (${describe(o.changes) || 'no drop'})`,
+            gain, damage: 0, changes: o.changes, pieces: [],
+          });
+        }
+    }
   }
 
   // Pieces, and the best per kind and partner piece.
@@ -468,6 +516,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
       ...(t.userAbility ? [{ who: 'user' as const, kind: 'ability' as const, name: t.userAbility }] : []),
       ...(t.allyAbility ? [{ who: 'ally' as const, kind: 'ability' as const, name: t.allyAbility }] : []),
       ...(t.allyItem ? [{ who: 'ally' as const, kind: 'item' as const, name: t.allyItem }] : []),
+      ...(t.allyMove ? [{ who: 'ally' as const, kind: 'move' as const, name: t.allyMove }] : []),
     ];
   }
   const best = new Map<string, Tech>();
@@ -476,6 +525,79 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
     if (!best.has(k)) best.set(k, t);
   }
   return [...best.values()].sort((a, b) => b.gain - a.gain);
+}
+
+// ── self techs: drawing the foes into helping ──────────────────────────────────
+
+const REDIRECTION = new Set(['Follow Me', 'Rage Powder']);
+const typeShareOf = (meta: NonNullable<TechContext['meta']>, types: readonly string[]) => types.reduce((n, t) => n + (meta.byType[t] ?? 0), 0);
+
+/**
+ * Techs one Pokémon does on its own by drawing the foes in (techs need a partner otherwise): Follow Me or Rage Powder
+ * pulling attacks into its own Weak Armor, Stamina, Justified or Weakness Policy, and its ability or item answering
+ * the foes' Intimidate (Defiant, Competitive, Rattled, Guard Dog, Adrenaline Orb). Weighed by how often the format's
+ * foes do it (`ctx.meta`): the share of their attacks that trigger it, the share of teams with Intimidate.
+ */
+export function selfTechs(mon: TechMon, ctx: TechContext = {}): Tech[] {
+  const meta = ctx.meta;
+  if (!meta) return [];
+  const out: Tech[] = [];
+  const abilities = mon.abilities.length ? mon.abilities : [null];
+  const items = mon.items.length ? mon.items : [null];
+  const tech = (t: Omit<Tech, 'user' | 'ally' | 'pieces' | 'damage'>, pieces: Tech['pieces']) =>
+    out.push({ ...t, user: mon.slug, ally: mon.slug, damage: 0, gain: Math.round(t.gain * 100) / 100, pieces });
+  const redirect = mon.moves.find((m) => REDIRECTION.has(m.name));
+  if (redirect)
+    for (const who of [...abilities.map((a) => ({ name: a, kind: 'ability' as const })), ...items.map((i) => ({ name: i, kind: 'item' as const }))])
+      for (const r of reactionsOf(who.name, 'hit')) {
+        // The share of the foes' attacks that trigger it.
+        let p = r.types ? typeShareOf(meta, r.types) : 1;
+        if (r.category === 'Physical') p *= meta.physical / Math.max(1e-9, meta.physical + meta.special);
+        if (r.category === 'Special') p *= meta.special / Math.max(1e-9, meta.physical + meta.special);
+        if (r.superEffective) {
+          const weakTo = Object.keys(meta.byType).filter((t) => attackMultiplier({ name: '', type: t as PokemonType }, mon.types, null).mult >= 2);
+          p *= typeShareOf(meta, weakTo) / Math.max(1e-9, typeShareOf(meta, Object.keys(meta.byType)));
+        }
+        if (r.crit) p *= 0.05;
+        const ch = toStats(r.boosts);
+        const gain = statsValue(mon, ch) * p;
+        if (gain <= 0.1) continue;
+        tech(
+          { kind: 'self', move: redirect.name, userAbility: who.kind === 'ability' ? who.name : null, allyAbility: null, allyItem: who.kind === 'item' ? who.name : null,
+            gain, changes: ch, summary: `${mon.name}'s ${redirect.name} draws the foes' attacks into its ${who.name}: ${describe(ch)} (about ${Math.round(p * 100)}% of their attacks trigger it)` },
+          [{ who: 'user', kind: 'move', name: redirect.name }, { who: 'user', kind: who.kind, name: who.name! }],
+        );
+      }
+  // The foes' Intimidate: answered by its ability or item.
+  if (meta.intimidate > 0)
+    for (const a of abilities)
+      for (const i of items) {
+        const o = dropOutcome(a, i, { atk: -1 }, { fromFoe: true, intimidate: true, lowered: 1 });
+        if (!o.parts.length) continue;
+        const gain = (statsValue(mon, o.changes) - statsValue(mon, { atk: -1 })) * meta.intimidate;
+        if (gain <= 0.1) continue;
+        tech(
+          { kind: 'self', move: 'Intimidate', userAbility: o.parts.includes(a ?? '\u0000') ? a : null, allyAbility: null, allyItem: o.parts.includes(i ?? '\u0000') ? i : null,
+            gain, changes: o.changes, summary: `The foes' Intimidate (on about ${Math.round(meta.intimidate * 100)}% of teams) into ${mon.name}'s ${o.parts.join(' and ')}: ${describe(o.changes) || 'no drop'}` },
+          [...(o.parts.includes(a ?? '\u0000') ? [{ who: 'user' as const, kind: 'ability' as const, name: a! }] : []), ...(o.parts.includes(i ?? '\u0000') ? [{ who: 'user' as const, kind: 'item' as const, name: i! }] : [])],
+        );
+      }
+  // Handing a foe a bad ability of its own (Skill Swap, Entrainment): the foe is slowed, the user freed of it.
+  for (const n of ['Skill Swap', 'Entrainment'] as const)
+    if (mon.moves.some((m) => m.name === n))
+      for (const a of abilities)
+        if (a && a in BAD && !flagged(a, n === 'Skill Swap' ? 'failskillswap' : 'noentrain'))
+          tech(
+            { kind: 'self', move: n, userAbility: a, allyAbility: null, allyItem: null, gain: BAD[a]! * (n === 'Skill Swap' ? 1.5 : 0.8),
+              summary: `${mon.name}'s ${n} hands a foe its ${a}${n === 'Skill Swap' ? ' and takes the foe’s ability' : ''}` },
+            [{ who: 'user', kind: 'move', name: n }, { who: 'user', kind: 'ability', name: a }],
+          );
+  const best = new Map<string, Tech>();
+  for (const t of out.sort((x, y) => y.gain - x.gain)) {
+    const k = `${t.move}|${t.userAbility}|${t.allyItem}`;
+    if (!best.has(k)) best.set(k, t);
+  }
+  return [...best.values()];
 }
 
 // ── known techs and search results ─────────────────────────────────────────────
@@ -507,29 +629,50 @@ export interface TechIdea extends Tech {
   allySlot: number;
   missing: number;
 }
+/** POST /api/formats/:id/team-analysis/tech-speed: a member's Speed with the boost a tech gives it. */
+export interface TechSpeedRow {
+  slot: number;
+  pokemon: import('../types').PokemonRef;
+  tech: string;
+  /** Speed stages the tech gives it. */
+  stage: number;
+  /** As built, and the fewest Speed points (best nature) that outspeed the most once boosted: its Speed points,
+   * nature, plain Speed, and the share (0–100) of the field's speed benchmarks it outspeeds before / after the boost. */
+  now: { spe: number; nature: string | null; speed: number; before: number; after: number };
+  best: { spe: number; nature: string | null; speed: number; before: number; after: number };
+  /** Benchmarks it outspeeds only once boosted (the best plan). */
+  beaten: string[];
+}
 /** GET /api/formats/:id/techs: each known tech's examples in the format. */
 export interface KnownTechExamples {
   key: string;
   pairs: number;
   seenTeams: number;
   examples: TechResult[];
+  /** Who can do it and who it helps (most used in the format first), and how many there are in all. */
+  users?: { name: string; usage: number }[];
+  userCount?: number;
+  partners?: { name: string; usage: number }[];
+  partnerCount?: number;
 }
 
-const ABSORBING = new Set(['Storm Drain', 'Lightning Rod', 'Motor Drive', 'Sap Sipper', 'Well-Baked Body', 'Wind Rider', 'Flash Fire', 'Water Absorb', 'Dry Skin', 'Volt Absorb', 'Earth Eater']);
-const HIT_BOOSTERS = new Set(['Justified', 'Water Compaction', 'Thermal Exchange', 'Steam Engine', 'Rattled', 'Weak Armor', 'Stamina']);
 /**
  * The known techs (Meta › Tech), first match wins: a tech the search finds is one of these, else novel. Their names
  * and explanations are the page's (web/src/pages/Tech.tsx), so they translate.
  */
 export const KNOWN_TECHS: { key: string; match: (t: Tech) => boolean }[] = [
   { key: 'receiver', match: (t) => t.kind === 'faint' },
+  { key: 'foe-intimidate', match: (t) => t.kind === 'foe' },
+  { key: 'bad-ability', match: (t) => t.kind === 'self' && (t.move === 'Skill Swap' || t.move === 'Entrainment') },
+  { key: 'intimidate-answer', match: (t) => t.kind === 'self' && t.move === 'Intimidate' },
+  { key: 'bait', match: (t) => t.kind === 'self' && REDIRECTION.has(t.move) },
   { key: 'simple-beam', match: (t) => t.move === 'Simple Beam' && t.kind === 'ability' && !(t.allyAbility && t.allyAbility in BAD) },
   { key: 'weakness-policy', match: (t) => t.allyItem === 'Weakness Policy' },
   { key: 'anger-point', match: (t) => t.kind === 'hit' && t.allyAbility === 'Anger Point' },
-  { key: 'hit-boost', match: (t) => t.kind === 'hit' && !!t.allyAbility && HIT_BOOSTERS.has(t.allyAbility) },
-  { key: 'absorb', match: (t) => t.kind === 'hit' && !!t.allyAbility && ABSORBING.has(t.allyAbility) },
+  { key: 'hit-boost', match: (t) => t.kind === 'hit' && !!t.allyAbility && has(t.allyAbility, 'hit') },
+  { key: 'absorb', match: (t) => t.kind === 'hit' && !!t.allyAbility && has(t.allyAbility, 'absorb') },
   { key: 'confusion', match: (t) => t.move === 'Swagger' || t.move === 'Flatter' },
-  { key: 'stat-drop', match: (t) => t.kind !== 'ability' && ['Defiant', 'Competitive', 'Contrary'].includes(t.allyAbility ?? '') },
+  { key: 'stat-drop', match: (t) => (t.kind === 'stats' || t.kind === 'hit') && !!t.allyAbility && has(t.allyAbility, 'invert') },
   { key: 'ability-swap', match: (t) => t.kind === 'ability' },
   { key: 'psych-up', match: (t) => t.kind === 'copy' },
 ];
