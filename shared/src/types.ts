@@ -1643,8 +1643,8 @@ export interface TeamAnalysis {
   offenseGaps: string[];
   /**
    * `score`: the pair's synergy score (0..1, 0.5 neutral) after field effects; `field`: why field effects changed it;
-   * `boost`: a spread attack of one that helps the other on purpose ("Pelipper's Surf triggers Gyarados's Weakness
-   * Policy (+2 Attack and Sp. Atk)", shared allyFire.ts allyBoost), counted in `score`.
+   * `boost`: a tech, a move one uses on the other so it gains (shared allyTech.ts: "Incineroar's Parting Shot on
+   * Kingambit with Defiant: +3 Attack"), counted in `score`.
    */
   pairs: { a: number; b: number; lift: number | null; share: number | null; teams?: number | null; score?: number; field?: string | null; boost?: string | null }[];
   /**

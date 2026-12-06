@@ -15,7 +15,7 @@ export interface ThreatField {
   event: string | null;
 }
 
-export type OptimizationCategory = 'item' | 'ability' | 'moves' | 'stats' | 'pokemon';
+export type OptimizationCategory = 'item' | 'ability' | 'moves' | 'stats' | 'pokemon' | 'tech';
 
 /** More Pokémon than this replaced = a new team, not an optimized one. */
 export const MAX_REPLACED_FOR_OPTIMIZE = 3;
@@ -42,6 +42,8 @@ export interface OptimizationChange {
   speed?: OptimizationSpeed;
   /** The slot with this change applied (on top of the earlier changes to the same slot). */
   after: TeamSlot;
+  /** A tech changes two Pokémon together: the other one, as it ends up. */
+  also?: { slot: number; after: TeamSlot };
 }
 
 /** How a suggested change moves Speed: the member's stat and what it (and the team) moves before. */
