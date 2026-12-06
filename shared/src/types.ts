@@ -1641,8 +1641,12 @@ export interface TeamAnalysis {
   defense: { type: string; weak: number; resist: number; immune: number; isGap: boolean; weakIdx: number[]; coverIdx: number[] }[];
   /** Types none of the team's damaging moves hit super effectively. */
   offenseGaps: string[];
-  /** `score`: the pair's synergy score (0..1, 0.5 neutral) after field effects; `field`: why field effects changed it. */
-  pairs: { a: number; b: number; lift: number | null; share: number | null; teams?: number | null; score?: number; field?: string | null }[];
+  /**
+   * `score`: the pair's synergy score (0..1, 0.5 neutral) after field effects; `field`: why field effects changed it;
+   * `boost`: a spread attack of one that helps the other on purpose ("Pelipper's Surf triggers Gyarados's Weakness
+   * Policy (+2 Attack and Sp. Atk)", shared allyFire.ts allyBoost), counted in `score`.
+   */
+  pairs: { a: number; b: number; lift: number | null; share: number | null; teams?: number | null; score?: number; field?: string | null; boost?: string | null }[];
   /**
    * Jobs two or more members do (Tailwind, Fake Out, redirection): who does each best and why, best first. Only one
    * usually comes to a game (you bring four), so the others' slots are mostly a choice at team preview.
