@@ -46,6 +46,8 @@ export interface TechMove {
   statChanges?: { stat: string; stage: number; who: string }[] | null;
   /** The chance (%) an attack's stat changes happen (a status move's always do). */
   statChance?: number | null;
+  /** Its priority (Sucker Punch +1): it goes before the user's hit, so a boost from that hit isn't up yet. */
+  priority?: number | null;
   ailment?: string | null;
 }
 
@@ -59,6 +61,8 @@ export interface TechMon {
   moves: TechMove[];
   /** Items it could hold (null: none). */
   items: (string | null)[];
+  /** A built set: `moves` are all its moves (a search's Pokémon keep only the ones a tech can use). */
+  built?: boolean;
 }
 
 export interface TechContext {
@@ -346,6 +350,33 @@ export function techMoves(moves: readonly TechMove[]): TechMove[] {
   return [...out, ...weakest.values()];
 }
 
+// ── what a boost is worth once it lands: HP left and turn order ────────────────
+
+/**
+ * A boost is only worth as much as the partner gets to use it. HP: a partner at 42% after the hit that set it off
+ * uses it far less than one at 86% (its value × HP left ^ 1.5: Earthquake into Kingambit's Weakness Policy, about
+ * 58%, keeps a quarter of the boost's worth; Frost Breath into Anger Point, about 14%, four fifths).
+ */
+export const hpLeftFactor = (damage: number) => Math.pow(Math.max(0, 1 - damage / 100), 1.5);
+
+/**
+ * Turn order: an Attack or Sp. Atk boost helps the same turn only if the partner moves after the user's hit with an
+ * attack of that kind that isn't a priority move (Sucker Punch goes first, before Weakness Policy is up). Otherwise it
+ * waits a turn (× 0.6), less again for a slow partner (base Speed under 70, × 0.75), which the foes hit before it acts.
+ * Speed and defensive boosts are for the turns after anyway. A search's Pokémon (not built) is taken to have a
+ * non-priority attack. Returns the factor and how it reads.
+ */
+export function timingOf(user: TechMon, ally: TechMon, changes: Partial<Record<StatKey, number>>): { factor: number; note: string | null } {
+  const stats = (['atk', 'spa'] as const).filter((k) => (changes[k] ?? 0) > 0);
+  if (!stats.length || user === ally) return { factor: 1, note: null };
+  const kinds: string[] = stats.map((k) => (k === 'atk' ? 'physical' : 'special'));
+  const plain = !ally.built || ally.moves.some((m) => kinds.includes(m.category) && (m.priority ?? 0) <= 0);
+  if (user.stats.spe > ally.stats.spe && plain) return { factor: 1, note: `${ally.name} moves after ${user.name}: boosted the same turn` };
+  const slow = ally.stats.spe < 70;
+  const why = !plain ? `${ally.name}'s attacks are priority moves, which go before the boost` : `${ally.name} usually moves first`;
+  return { factor: 0.6 * (slow ? 0.75 : 1), note: `${why}: the boost waits a turn${slow ? `, and ${ally.name} is slow` : ''}` };
+}
+
 // ── the techs between two Pokémon ──────────────────────────────────────────────
 
 const SETUP_SOURCES = (p: TechMon) => p.moves.filter((m) => m.category === 'status' && (m.statChanges ?? []).some((c) => c.who === 'user' && c.stage > 0));
@@ -393,19 +424,22 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
           const damage = r?.damage ?? (SELF_KO_SPREAD.has(m.name) ? estimateDamage(user, ua, m, ally, ab, brought) : 0);
           if (damage >= 95) continue; // it would knock the partner out
           const boost = r ? statsValue(ally, r.changes) + (r.heal ? 0.25 : 0) + (r.parts.some((x) => x.startsWith('Flash Fire')) ? 0.5 : 0) : 0;
-          const gain = boost + receives - (damage / 100) * 0.6 + (where === 'spread' ? 0.05 : 0);
+          // What it's worth once it lands: the HP the partner keeps, and whether it uses the boost the same turn.
+          const timing = timingOf(user, ally, { ...(r?.changes ?? {}), ...(receives && physicalMon(ally) ? { atk: 1 } : receives ? { spa: 1 } : {}) });
+          const gain = (boost + receives) * hpLeftFactor(damage) * timing.factor + (where === 'spread' ? 0.05 : 0);
           if (gain <= 0.05) continue;
           const bits: string[] = [];
           if (r) bits.push(`${r.absorbs ? 'into' : 'hits'} ${ally.name}'s ${r.parts.join(' and ')}${describe(r.changes) ? ` (${describe(r.changes)})` : ''}${damage ? `, about ${damage}% damage` : ''}`);
           else if (damage) bits.push(`hits ${ally.name} for about ${damage}%`);
           if (receives) bits.push(`${user.name} faints and ${ab} gives ${ally.name} ${ua}`);
+
           tech({
             kind: receives ? 'faint' : 'hit',
             move: m.name,
             userAbility: receives || (ua && /Power$/.test(ua) && m.category === 'physical') ? ua : null,
             allyAbility: (r?.triggered ?? '').includes(ab ?? '\u0000') || receives ? ab : null,
             allyItem: (r?.triggered ?? '').includes(it ?? '\u0000') ? it : null,
-            summary: `${user.name}'s ${m.name} ${bits.join('; then ')}`,
+            summary: `${user.name}'s ${m.name} ${bits.join('; then ')}${timing.note && (boost > 0 || receives) ? ` (${timing.note})` : ''}`,
             gain,
             damage,
             ...(r ? { changes: r.changes } : {}),
@@ -431,12 +465,13 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
       for (const it of statItems) {
         const o = statMoveOutcome(m, ally, ab, it);
         if (!o || o.confused) continue;
-        const gain = statsValue(ally, o.changes);
+        const timing = timingOf(user, ally, o.changes);
+        const gain = statsValue(ally, o.changes) * timing.factor;
         if (gain <= 0.15) continue;
         tech({
           kind: 'stats', move: m.name, userAbility: null,
           allyAbility: o.parts.includes(ab ?? '\u0000') ? ab : null, allyItem: o.parts.includes(it ?? '\u0000') ? it : null,
-          summary: `${user.name}'s ${m.name} on ${ally.name} with ${o.parts.join(' and ')}: ${describe(o.changes)}`,
+          summary: `${user.name}'s ${m.name} on ${ally.name} with ${o.parts.join(' and ')}: ${describe(o.changes)}${timing.note ? ` (${timing.note})` : ''}`,
           gain, damage: 0, changes: o.changes, pieces: [],
         });
       }
