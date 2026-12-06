@@ -629,19 +629,32 @@ export interface TechIdea extends Tech {
   allySlot: number;
   missing: number;
 }
-/** POST /api/formats/:id/team-analysis/tech-speed: a member's Speed with the boost a tech gives it. */
+/** A member's attacking stats with the boost a tech gives it (Optimize Offenses' model, KOs from a 90% chance). */
+export interface TechOffense {
+  tech: string;
+  boosts: Partial<Record<StatKey, number>>;
+  /** As built: its Attack / Sp. Atk points and the weighted offense score (0–100) before and after the boost. */
+  now: { atk: number; spa: number; before: number; after: number };
+  /** The fewest Attack / Sp. Atk points that keep the boosted score (spare points can go to bulk). */
+  best: { atk: number; spa: number; after: number };
+  /** Threats whose hits to KO the boost changes ("2HKO" → "OHKO"), with their share of the threats' weight. */
+  thresholds: { name: string; move: string; before: string; after: string; share: number }[];
+}
+/** POST /api/formats/:id/team-analysis/tech-speed: a member's stats with the boosts its techs give it. */
 export interface TechSpeedRow {
   slot: number;
   pokemon: import('../types').PokemonRef;
   tech: string;
-  /** Speed stages the tech gives it. */
+  /** Speed stages a tech gives it (0: none; `now` / `best` null). */
   stage: number;
   /** As built, and the fewest Speed points (best nature) that outspeed the most once boosted: its Speed points,
    * nature, plain Speed, and the share (0–100) of the field's speed benchmarks it outspeeds before / after the boost. */
-  now: { spe: number; nature: string | null; speed: number; before: number; after: number };
-  best: { spe: number; nature: string | null; speed: number; before: number; after: number };
+  now: { spe: number; nature: string | null; speed: number; before: number; after: number } | null;
+  best: { spe: number; nature: string | null; speed: number; before: number; after: number } | null;
   /** Benchmarks it outspeeds only once boosted (the best plan). */
   beaten: string[];
+  /** Its attacking stats with an Attack / Sp. Atk boost a tech gives it. */
+  offense?: TechOffense;
 }
 /** GET /api/formats/:id/techs: each known tech's examples in the format. */
 export interface KnownTechExamples {
