@@ -98,6 +98,8 @@ export interface TutorOptions {
   settingsFile?: string;
   /** How a recording is compressed / its codec read / the folder opened / a folder picked (tests stub). */
   compress?: (input: string, output: string, kbps: number) => { cmd: string; args: string[] };
+  /** How a clip is cut from a recording (from / length in seconds; tests stub). */
+  clip?: (input: string, output: string, from: number, length: number) => { cmd: string; args: string[] };
   probe?: (file: string) => string | null;
   open?: (dir: string) => { cmd: string; args: string[] };
   chooseFolder?: () => Promise<string | null>;
@@ -862,5 +864,62 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       return { notes: all[noteKey(file)] ?? [] };
     },
   );
+
+
+  // ── Clips: a stretch of a recording saved as its own video (Clips/ in the recordings folder) ──
+  const clipDir = () => path.join(dir, 'Clips');
+  const clipCmd =
+    opts.clip ??
+    ((input: string, output: string, from: number, length: number) => ({
+      cmd: 'ffmpeg',
+      // A stream copy: instant and the same on every OS; it starts at the keyframe at or just before `from`.
+      args: ['-hide_banner', '-loglevel', 'error', '-y', '-ss', String(from), '-i', input, '-t', String(length), '-c', 'copy', '-avoid_negative_ts', 'make_zero', output],
+    }));
+  const clock = (t: number) => `${Math.floor(t / 60)}m${String(Math.floor(t % 60)).padStart(2, '0')}s`;
+  app.post<{ Params: { file: string }; Body: { from: number; to: number; label?: string } }>(
+    '/api/tutor/recordings/:file/clip',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['from', 'to'],
+          additionalProperties: false,
+          properties: { from: { type: 'number', minimum: 0 }, to: { type: 'number', minimum: 0 }, label: { type: 'string', maxLength: 60 } },
+        },
+      },
+    },
+    async (req, reply) => {
+      const file = recording(req.params.file);
+      if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
+      const { from, to } = req.body;
+      if (!(to > from) || to - from > 30 * 60) return reply.code(400).send({ error: 'bad_range', message: 'Pick an end after the start, at most 30 minutes long.' });
+      const ext = path.extname(file);
+      const label = (req.body.label ?? `${clock(from)}-${clock(to)}`).replace(/[^\w .()-]/g, '_').trim();
+      fs.mkdirSync(clipDir(), { recursive: true });
+      let name = `${file.slice(0, -ext.length)} ${label}${ext}`;
+      for (let n = 2; fs.existsSync(path.join(clipDir(), name)); n++) name = `${file.slice(0, -ext.length)} ${label} (${n})${ext}`;
+      const out = path.join(clipDir(), name);
+      const { cmd, args } = clipCmd(path.join(dir, file), out, from, to - from);
+      const ok = await new Promise<boolean>((resolve) => {
+        const c = spawn(cmd, args, { stdio: 'ignore' });
+        c.on('error', () => resolve(false));
+        c.on('close', (code) => resolve(code === 0));
+      });
+      if (!ok || !fs.existsSync(out) || !fs.statSync(out).size) {
+        fs.rmSync(out, { force: true });
+        return reply.code(500).send({ error: 'clip_failed', message: 'The clip couldn’t be made (ffmpeg failed).' });
+      }
+      return { clip: name };
+    },
+  );
+  app.get<{ Params: { name: string } }>('/api/tutor/clips/:name', async (req, reply) => {
+    const name = path.basename(req.params.name);
+    const file = path.join(clipDir(), name);
+    if (name !== req.params.name || !VIDEO.test(name) || !fs.existsSync(file)) return reply.code(404).send({ error: 'clip', message: 'No such clip.' });
+    return reply
+      .header('Content-Type', name.endsWith('.webm') ? 'video/webm' : 'video/mp4')
+      .header('Content-Disposition', `attachment; filename="${name.replace(/"/g, '')}"`)
+      .send(fs.createReadStream(file));
+  });
 
 }

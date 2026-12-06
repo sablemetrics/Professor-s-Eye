@@ -12,6 +12,7 @@ import { narrate } from '../lib/turnLog';
 import { Card, Empty } from './ui';
 import { OpponentTeam } from './OpponentTeam';
 import { TurnNotes } from './TurnNotes';
+import { ClipMaker } from './ClipMaker';
 import { linkTarget } from '../lib/notes';
 import { useRoute } from '../lib/router';
 
@@ -643,6 +644,13 @@ export function recordingTitle(r: Pick<TutorRecording, 'file' | 'modifiedAt' | '
   return `${WHEN.format(d)} · ${r.opponent ? `vs ${r.opponent}` : r.hasLog ? 'Battle' : 'Recording'}`;
 }
 
+/** Your record against one opponent across your recordings, by trainer name (case ignored). Exported for tests. */
+export function opponentGames(recs: Pick<TutorRecording, 'opponent' | 'result'>[], opponent: string) {
+  const key = opponent.trim().toLowerCase();
+  const games = recs.filter((r) => r.opponent?.trim().toLowerCase() === key);
+  return { games: games.length, ...recordOf(games) };
+}
+
 /** Won / Lost / Draw from a turn log's result (anything else isn't a finished game). */
 export function outcome(result: string | null | undefined): 'won' | 'lost' | 'draw' | null {
   const r = (result ?? '').toLowerCase();
@@ -839,6 +847,21 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                 <span className="min-w-0 flex-1 truncate" title={r.file}>
                   <span className="font-medium">{recordingTitle(r)}</span>
                   <ResultBadge result={r.result} />
+                  {r.opponent &&
+                    (() => {
+                      const h = opponentGames(all, r.opponent);
+                      return h.games > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => setQ(r.opponent!)}
+                          className="ml-2 rounded bg-surface-2 px-1.5 py-0.5 text-[11px] text-ink-2 hover:text-ink"
+                          title={`Show every recording against ${r.opponent}`}
+                        >
+                          {h.games} games vs {r.opponent} · {h.won}–{h.lost}
+                          {h.draw ? `–${h.draw}` : ''}
+                        </button>
+                      ) : null;
+                    })()}
                   {!r.hasLog && <span className="ml-2 text-xs text-ink-3">no battle seen</span>}
                   <span className="ml-2 text-xs text-ink-3">{r.file}</span>
                 </span>
@@ -987,6 +1010,7 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
   useEffect(applyRate, [rate]);
   const [log, setLog] = useState<TutorGameLog | null>(null);
   const [now, setNow] = useState(0);
+  const [duration, setDuration] = useState(0);
   useEffect(() => {
     if (!rec.hasLog) return setLog(null);
     getJson<TutorGameLog>(`/api/tutor/recordings/${encodeURIComponent(rec.file)}/log`).then(setLog, () => setLog(null));
@@ -1047,8 +1071,9 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
           src={`/api/tutor/recordings/${encodeURIComponent(rec.file)}/video`}
           className="aspect-video w-full rounded-lg bg-black"
           onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)}
-          onLoadedMetadata={() => {
+          onLoadedMetadata={(e) => {
             applyRate();
+            setDuration(e.currentTarget.duration || 0);
             if (startAt && !opened.current) {
               opened.current = true;
               void seekTo(startAt - LEAD_IN, 'Loading your note…', current);
@@ -1078,6 +1103,7 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
         <p className="mt-1 text-xs text-ink-3">Jumping to turns is slow in this file: Compress it for instant jumps.</p>
       )}
       <TurnMarkers marks={marks} current={current} onSeek={(i) => void seek(i)} />
+      <ClipMaker file={rec.file} marks={marks} duration={duration} />
       <TurnNotes file={rec.file} marks={marks} now={now + LEAD_IN} onSeek={(t) => void seekTo(t - LEAD_IN, 'Loading your note…', current)} />
       {log && <GameLog log={log} />}
     </div>
