@@ -221,7 +221,7 @@ def watch(source: Optional[str], *, port: int, device: str = capture.DEFAULT_DEV
     def state() -> Dict:
         with lock:
             snap = tracker.snapshot()
-            keys = ("phase", "turn", "result", "started_t", "ended_t", "done", "opponent", "trainer", "preview", "log")
+            keys = ("phase", "turn", "result", "started_t", "ended_t", "done", "opponent", "trainer", "preview", "log", "sides")
             return json.loads(json.dumps({**{k: snap[k] for k in keys}, "box": box["snap"]}))
 
     server = serve(state, port, page="<!doctype html><meta charset=utf-8><title>Match Recorder</title>"

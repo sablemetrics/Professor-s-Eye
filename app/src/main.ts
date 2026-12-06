@@ -10,6 +10,7 @@
  * --smoke opens, loads, reports and quits (a packaging / CI check).
  */
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, session, shell, systemPreferences } from 'electron';
 import { ensureReader } from './reader';
@@ -69,7 +70,12 @@ async function start() {
       },
     },
   });
-  const address = await server.listen({ host: '127.0.0.1', port: 0 });
+  // 3002 when it's free, so the stream overlay's address (#/overlay, an OBS Browser Source) stays the same between launches.
+  const free = await new Promise<boolean>((done) => {
+    const probe = net.createServer().once('error', () => done(false));
+    probe.once('listening', () => probe.close(() => done(true))).listen(3002, '127.0.0.1');
+  });
+  const address = await server.listen({ host: '127.0.0.1', port: free ? 3002 : 0 });
   allowCapture();
 
   win = new BrowserWindow({

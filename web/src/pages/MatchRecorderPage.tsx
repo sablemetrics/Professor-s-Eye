@@ -37,6 +37,15 @@ export function MatchRecorderPage() {
         quality={status.data?.quality}
       />
       <p className="text-sm text-ink-3">
+        <b>Stream overlay:</b> while Auto-record is detecting matches, add{' '}
+        <code className="rounded bg-surface-2 px-1">{`${location.origin}/#/overlay`}</code>{' '}
+        <button type="button" className="text-accent hover:underline" onClick={() => void navigator.clipboard.writeText(`${location.origin}/#/overlay`)}>
+          Copy
+        </button>{' '}
+        to OBS as a Browser Source (1280 × 200 works well). It shows the turn, team preview and each side’s Pokémon with
+        their HP, all read from the screen: nothing the screen doesn’t show, and no advice.
+      </p>
+      <p className="text-sm text-ink-3">
         Your recordings (watch them back, the turn log, BillBot’s review) are in{' '}
         <a className="text-accent hover:underline" href={href('/tools/viewer')}>
           Match Viewer

@@ -112,6 +112,29 @@ const fromThisMac = (ip: string) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].inc
 
 const VIDEO = /\.(mp4|mov|mkv|webm)$/i;
 
+type SeenSide = { active?: string[]; fainted?: string[]; seen?: Record<string, { hp?: number | null; mega?: boolean }> };
+/** The overlay's view of the detector's state (exported for tests): names and HP of each side's Pokémon in play. */
+export function overlayOf(st: Record<string, unknown>) {
+  const side = (s: SeenSide | undefined) =>
+    s
+      ? {
+          active: (s.active ?? []).map((name) => ({ name, hp: s.seen?.[name]?.hp ?? null })),
+          seen: Object.keys(s.seen ?? {}).length,
+          fainted: (s.fainted ?? []).length,
+        }
+      : null;
+  const sides = (st.sides ?? {}) as { you?: SeenSide; foe?: SeenSide };
+  const preview = (st.preview ?? {}) as { you?: string[]; foe?: string[] };
+  return {
+    phase: (st.phase as 'idle' | 'preview' | 'battle' | 'ended') ?? 'idle',
+    turn: Number(st.turn) || 0,
+    opponent: (st.opponent as string | null) ?? null,
+    preview: { you: (preview.you ?? []).filter(Boolean), foe: (preview.foe ?? []).filter(Boolean) },
+    you: side(sides.you),
+    foe: side(sides.foe),
+  };
+}
+
 /** The tags a turn note can carry (web/src/lib/notes.ts has the same list, with labels). */
 export const NOTE_TAGS = ['misplay', 'good-read', 'check-calc', 'key-moment'] as const;
 /** A note on a moment of a recording: where (seconds, the turn), what you noted, its tags. */
@@ -920,6 +943,21 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       .header('Content-Type', name.endsWith('.webm') ? 'video/webm' : 'video/mp4')
       .header('Content-Disposition', `attachment; filename="${name.replace(/"/g, '')}"`)
       .send(fs.createReadStream(file));
+  });
+
+
+  // ── Stream overlay (#/overlay, an OBS Browser Source): only what the screen already shows, read by the Match
+  // Recorder's detector: the phase, the turn, team preview, each side's Pokémon in play with their HP as read, and how
+  // many are left. No advice of any kind.
+  app.get('/api/tutor/overlay', async () => {
+    const idle = { phase: 'idle' as const, turn: 0, opponent: null, preview: { you: [], foe: [] }, you: null, foe: null };
+    if (!watch) return idle;
+    try {
+      const res = await fetch(`http://127.0.0.1:${watchPort}/state`, { signal: AbortSignal.timeout(1500) });
+      return overlayOf((await res.json()) as Record<string, unknown>);
+    } catch {
+      return idle;
+    }
   });
 
 }

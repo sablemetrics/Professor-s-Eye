@@ -15,6 +15,7 @@ import { MatchViewerPage } from "./pages/MatchViewerPage";
 import { TutorPage } from "./pages/TutorPage";
 import { ResultsLogPage } from "./pages/ResultsLogPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { OverlayPage } from "./pages/OverlayPage";
 
 /** GET /api/profeye (server/src/app.ts ProfEyeStatus). */
 export interface ProfEyeStatus {
@@ -83,6 +84,8 @@ export function LanguageSelect() {
 export function App() {
   const route = useRoute();
   const status = useApi<ProfEyeStatus>("/api/profeye").data;
+  // The stream overlay is a bare, transparent page for OBS: no header, no app background.
+  if (route.startsWith("/overlay")) return <OverlayPage />;
   return (
     <LanguageProvider>
       <GameNamesProvider>
