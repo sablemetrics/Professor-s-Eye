@@ -1,5 +1,6 @@
 import type { PokemonType, StatKey, StatTable } from '../types';
 import { attackMultiplier } from './resist';
+import { natureMultiplier } from './natures';
 import { calcStat } from './stats';
 import { targetKind } from './targetKind';
 import { ABILITY_FLAGS, REACTIONS } from './reactionTable';
@@ -63,6 +64,9 @@ export interface TechMon {
   items: (string | null)[];
   /** A built set: `moves` are all its moves (a search's Pokémon keep only the ones a tech can use). */
   built?: boolean;
+  /** A built set's nature and stat points (its Speed decides who moves first). */
+  nature?: string | null;
+  sp?: Partial<StatTable>;
 }
 
 export interface TechContext {
@@ -75,6 +79,8 @@ export interface TechContext {
    * attacks physical, special and of each type. Self techs (drawing attacks, answering Intimidate) are weighed by it.
    */
   meta?: { intimidate: number; physical: number; special: number; byType: Record<string, number> };
+  /** The team runs Trick Room (built teams: true or false); a search (unset) tries it as an option. */
+  trickRoom?: boolean;
 }
 
 export interface Tech {
@@ -359,22 +365,106 @@ export function techMoves(moves: readonly TechMove[]): TechMove[] {
  */
 export const hpLeftFactor = (damage: number) => Math.pow(Math.max(0, 1 - damage / 100), 1.5);
 
+/** A Pokémon's Speed at level 50 (Champions: `floor(nature × (base + points + 20))`, Choice Scarf × 1.5). */
+export function speedOf(base: number, points: number, nature: 1.1 | 1 | 0.9, scarf = false): number {
+  const s = Math.floor(nature * (base + points + 20));
+  return scarf ? Math.floor(s * 1.5) : s;
+}
+/** A built set's Speed (its nature, points and Choice Scarf); null when it isn't built or has no spread yet (no nature, no points). */
+export function builtSpeed(p: TechMon): number | null {
+  if (!p.built || (!p.nature && !Object.values(p.sp ?? {}).some((v) => (v ?? 0) > 0))) return null;
+  const s = calcStat('spe', p.stats.spe, p.sp?.spe ?? 0, p.nature ?? null);
+  return p.items[0] === 'Choice Scarf' ? Math.floor(s * 1.5) : s;
+}
+/** A partner this slow (base 70, no Speed points: 90) is usually hit by the foes before it acts. */
+const SLOW_SPEED = 90;
+
 /**
  * Turn order: an Attack or Sp. Atk boost helps the same turn only if the partner moves after the user's hit with an
- * attack of that kind that isn't a priority move (Sucker Punch goes first, before Weakness Policy is up). Otherwise it
- * waits a turn (× 0.6), less again for a slow partner (base Speed under 70, × 0.75), which the foes hit before it acts.
- * Speed and defensive boosts are for the turns after anyway. A search's Pokémon (not built) is taken to have a
- * non-priority attack. Returns the factor and how it reads.
+ * attack of that kind that isn't a priority move (Sucker Punch goes first, before Weakness Policy is up). The Speeds
+ * are the real level-50 numbers, not base stats: max Speed Azumarill (Speed nature, 32 points: 112) outspeeds
+ * Passimian with no Speed points (100). A built set's own Speed (nature, points, Choice Scarf) is used, and its
+ * team's Trick Room; a search tries, in order, the order as both are with no Speed points (× 1), the user with a
+ * Speed nature and 32 points against the partner with none (× 0.9) or a Speed-lowering nature (× 0.85), the user
+ * holding a Choice Scarf (× 0.8), and Trick Room (× 0.7, the slower first; × 0.65 with the Speeds pushed apart:
+ * it takes a turn and a slot to set up). A built team's Trick Room counts × 0.8. A
+ * priority attack by the user goes first anyway. Otherwise the boost waits a turn (× 0.6), less again for a slow
+ * partner (× 0.75), which the foes hit before it acts. Speed and defensive boosts are for the turns after anyway.
+ * A search's Pokémon (not built) is taken to have a non-priority attack. Returns the factor and how it reads.
  */
-export function timingOf(user: TechMon, ally: TechMon, changes: Partial<Record<StatKey, number>>): { factor: number; note: string | null } {
+export function timingOf(user: TechMon, ally: TechMon, changes: Partial<Record<StatKey, number>>, ctx: TechContext = {}, move?: TechMove): { factor: number; note: string | null } {
   const stats = (['atk', 'spa'] as const).filter((k) => (changes[k] ?? 0) > 0);
   if (!stats.length || user === ally) return { factor: 1, note: null };
   const kinds: string[] = stats.map((k) => (k === 'atk' ? 'physical' : 'special'));
-  const plain = !ally.built || ally.moves.some((m) => kinds.includes(m.category) && (m.priority ?? 0) <= 0);
-  if (user.stats.spe > ally.stats.spe && plain) return { factor: 1, note: `${ally.name} moves after ${user.name}: boosted the same turn` };
-  const slow = ally.stats.spe < 70;
-  const why = !plain ? `${ally.name}'s attacks are priority moves, which go before the boost` : `${ally.name} usually moves first`;
-  return { factor: 0.6 * (slow ? 0.75 : 1), note: `${why}: the boost waits a turn${slow ? `, and ${ally.name} is slow` : ''}` };
+  const attacks = ally.built ? ally.moves.filter((m) => kinds.includes(m.category)) : [];
+  const plain = !ally.built || attacks.some((m) => (m.priority ?? 0) <= 0);
+  const u = user.name;
+  const a = ally.name;
+  if (!plain) return { factor: 0.6, note: `${a}'s attacks are priority moves, which go before the boost: it waits a turn` };
+  if ((move?.priority ?? 0) > 0) return { factor: 1, note: `${move!.name} goes first with priority: ${a} is boosted the same turn` };
+  const uBuilt = builtSpeed(user);
+  const aBuilt = builtSpeed(ally);
+  const wait = (why: string, aSpeed: number, trick: boolean) => {
+    const slow = aSpeed < SLOW_SPEED && !trick;
+    return { factor: 0.6 * (slow ? 0.75 : 1), note: `${why}: the boost waits a turn${slow ? `, and ${a} is slow` : ''}` };
+  };
+  // Built sets: their own Speeds, and the team's Trick Room.
+  if (uBuilt != null && aBuilt != null) {
+    if (uBuilt > aBuilt) return { factor: 1, note: `${u} (${uBuilt} Speed) outspeeds ${a} (${aBuilt}): boosted the same turn` };
+    if (ctx.trickRoom && uBuilt < aBuilt) return { factor: 0.8, note: `${u} (${uBuilt} Speed) moves first under your Trick Room (${a}: ${aBuilt}): boosted the same turn there` };
+    const fix = speedFix(user, aBuilt);
+    if (uBuilt === aBuilt) return { factor: 0.8, note: `${u} and ${a} tie at ${uBuilt} Speed: boosted the same turn half the time${fix ? `; ${fix}` : ''}` };
+    const w = wait(`${a} (${aBuilt} Speed) moves before ${u} (${uBuilt})`, aBuilt, false);
+    return fix ? { ...w, note: `${w.note}; ${fix}` } : w;
+  }
+  // A search: the cheapest Speeds that put the user first.
+  const ub = user.stats.spe;
+  const ab = ally.stats.spe;
+  const uNone = uBuilt ?? speedOf(ub, 0, 1);
+  const uMax = uBuilt ?? speedOf(ub, 32, 1.1);
+  const aNone = aBuilt ?? speedOf(ab, 0, 1);
+  const aMin = aBuilt ?? speedOf(ab, 0, 0.9);
+  const aMax = aBuilt ?? speedOf(ab, 32, 1.1);
+  const uMin = uBuilt ?? speedOf(ub, 0, 0.9);
+  if (uNone > aNone) return { factor: 1, note: `${u} (${uNone} Speed) outspeeds ${a} (${aNone}): boosted the same turn` };
+  if (uMax > aNone) return { factor: 0.9, note: `${u} with a Speed nature and 32 Speed points (${uMax}) outspeeds ${a} with none (${aNone}): boosted the same turn` };
+  if (uMax > aMin) return { factor: 0.85, note: `${u} with a Speed nature and 32 Speed points (${uMax}) outspeeds ${a} with a Speed-lowering nature (${aMin}): boosted the same turn` };
+  const scarf = uBuilt == null ? speedOf(ub, 32, 1.1, true) : null;
+  if (scarf != null && scarf > aNone) return { factor: 0.8, note: `${u} with a Choice Scarf (${scarf} Speed) outspeeds ${a} (${aNone}): boosted the same turn` };
+  if (ctx.trickRoom !== false) {
+    if (uNone < aNone) return { factor: 0.7, note: `under Trick Room ${u} (${uNone} Speed) moves before ${a} (${aNone}): boosted the same turn` };
+    if (uMin < aMax) return { factor: 0.65, note: `under Trick Room ${u} with a Speed-lowering nature (${uMin} Speed) moves before ${a} with 32 Speed points (${aMax}): boosted the same turn` };
+  }
+  return wait(`${a} moves first`, aNone, false);
+}
+
+/**
+ * For a built set slower than its partner: the fewest Speed points that outspeed `target`, with its own nature, else
+ * a Speed nature (Jolly for an attacker using Attack, Timid for Sp. Atk); null if 32 points can't. Points within the
+ * 66 still free first; else `moved`: the points that must come out of its other stats (bulk first).
+ */
+export function speedPlan(user: TechMon, target: number): { spe: number; nature: string | null; speed: number; moved: number } | null {
+  const now = user.sp?.spe ?? 0;
+  const spent = Object.values(user.sp ?? {}).reduce<number>((n, v) => n + (v ?? 0), 0);
+  const free = 66 - spent;
+  const scarf = user.items[0] === 'Choice Scarf';
+  const own = natureMultiplier(user.nature ?? null, 'spe') as 1.1 | 1 | 0.9;
+  const tries: { nature: string | null; mult: 1.1 | 1 | 0.9 }[] = [{ nature: null, mult: own }, ...(own < 1.1 ? [{ nature: user.stats.atk >= user.stats.spa ? 'Jolly' : 'Timid', mult: 1.1 as const }] : [])];
+  for (const within of [true, false])
+    for (const t of tries)
+      for (let sp = t.nature ? now : now + 1; sp <= (within ? Math.min(32, now + free) : 32); sp++) {
+        const v = speedOf(user.stats.spe, sp, t.mult, scarf);
+        if (v > target) return { spe: sp, nature: t.nature, speed: v, moved: Math.max(0, sp - now - free) };
+      }
+  return null;
+}
+function speedFix(user: TechMon, target: number): string | null {
+  const p = speedPlan(user, target);
+  if (!p) return null;
+  const now = user.sp?.spe ?? 0;
+  const moved = p.moved ? `, ${p.moved} of them moved from its other stats` : '';
+  if (!p.nature) return `${p.spe} Speed points${moved} would put ${user.name} first (${p.speed})`;
+  return `a Speed nature${p.spe > now ? ` and ${p.spe} Speed points${moved}` : ''} would put ${user.name} first (${p.speed})`;
 }
 
 // ── the techs between two Pokémon ──────────────────────────────────────────────
@@ -425,7 +515,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
           if (damage >= 95) continue; // it would knock the partner out
           const boost = r ? statsValue(ally, r.changes) + (r.heal ? 0.25 : 0) + (r.parts.some((x) => x.startsWith('Flash Fire')) ? 0.5 : 0) : 0;
           // What it's worth once it lands: the HP the partner keeps, and whether it uses the boost the same turn.
-          const timing = timingOf(user, ally, { ...(r?.changes ?? {}), ...(receives && physicalMon(ally) ? { atk: 1 } : receives ? { spa: 1 } : {}) });
+          const timing = timingOf(user, ally, { ...(r?.changes ?? {}), ...(receives && physicalMon(ally) ? { atk: 1 } : receives ? { spa: 1 } : {}) }, ctx, m);
           const gain = (boost + receives) * hpLeftFactor(damage) * timing.factor + (where === 'spread' ? 0.05 : 0);
           if (gain <= 0.05) continue;
           const bits: string[] = [];
@@ -465,7 +555,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
       for (const it of statItems) {
         const o = statMoveOutcome(m, ally, ab, it);
         if (!o || o.confused) continue;
-        const timing = timingOf(user, ally, o.changes);
+        const timing = timingOf(user, ally, o.changes, ctx, m);
         const gain = statsValue(ally, o.changes) * timing.factor;
         if (gain <= 0.15) continue;
         tech({
@@ -690,6 +780,11 @@ export interface TechSpeedRow {
   beaten: string[];
   /** Its attacking stats with an Attack / Sp. Atk boost a tech gives it. */
   offense?: TechOffense;
+  /**
+   * Turn order for that boost: the partner whose move sets it off is slower as built, so the boost waits a turn; the
+   * fewest Speed points (and nature) on that partner that let it move first, from real level-50 Speeds.
+   */
+  order?: { tech: string; userSlot: number; userName: string; userSpeed: number; speed: number; plan: { spe: number; nature: string | null; speed: number; moved: number } | null };
 }
 /** GET /api/formats/:id/techs: each known tech's examples in the format. */
 export interface KnownTechExamples {
