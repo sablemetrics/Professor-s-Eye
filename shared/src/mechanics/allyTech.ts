@@ -64,6 +64,8 @@ export interface TechMon {
   items: (string | null)[];
   /** A built set: `moves` are all its moves (a search's Pokémon keep only the ones a tech can use). */
   built?: boolean;
+  /** A Mega: it always holds its Mega Stone, so it can never hold another item (no Weakness Policy, no Choice Scarf). */
+  mega?: boolean;
   /** A built set's nature and stat points (its Speed decides who moves first). */
   nature?: string | null;
   sp?: Partial<StatTable>;
@@ -365,6 +367,12 @@ export function techMoves(moves: readonly TechMove[]): TechMove[] {
  */
 export const hpLeftFactor = (damage: number) => Math.pow(Math.max(0, 1 - damage / 100), 1.5);
 
+/**
+ * The items a Pokémon can hold for a tech. Hard rule: a Mega always holds its own Mega Stone (the stone is what makes
+ * it Mega), which triggers nothing, so it never holds a reaction item or a Choice Scarf; its Mega ability still works.
+ */
+export const heldItems = (p: TechMon): (string | null)[] => (p.mega ? [null] : p.items.length ? p.items : [null]);
+
 /** A Pokémon's Speed at level 50 (Champions: `floor(nature × (base + points + 20))`, Choice Scarf × 1.5). */
 export function speedOf(base: number, points: number, nature: 1.1 | 1 | 0.9, scarf = false): number {
   const s = Math.floor(nature * (base + points + 20));
@@ -374,7 +382,7 @@ export function speedOf(base: number, points: number, nature: 1.1 | 1 | 0.9, sca
 export function builtSpeed(p: TechMon): number | null {
   if (!p.built || (!p.nature && !Object.values(p.sp ?? {}).some((v) => (v ?? 0) > 0))) return null;
   const s = calcStat('spe', p.stats.spe, p.sp?.spe ?? 0, p.nature ?? null);
-  return p.items[0] === 'Choice Scarf' ? Math.floor(s * 1.5) : s;
+  return !p.mega && p.items[0] === 'Choice Scarf' ? Math.floor(s * 1.5) : s;
 }
 /** A partner this slow (base 70, no Speed points: 90) is usually hit by the foes before it acts. */
 const SLOW_SPEED = 90;
@@ -429,7 +437,8 @@ export function timingOf(user: TechMon, ally: TechMon, changes: Partial<Record<S
   if (uNone > aNone) return { factor: 1, note: `${u} (${uNone} Speed) outspeeds ${a} (${aNone}): boosted the same turn` };
   if (uMax > aNone) return { factor: 0.9, note: `${u} with a Speed nature and 32 Speed points (${uMax}) outspeeds ${a} with none (${aNone}): boosted the same turn` };
   if (uMax > aMin) return { factor: 0.85, note: `${u} with a Speed nature and 32 Speed points (${uMax}) outspeeds ${a} with a Speed-lowering nature (${aMin}): boosted the same turn` };
-  const scarf = uBuilt == null ? speedOf(ub, 32, 1.1, true) : null;
+  // A Mega can't hold a Choice Scarf (it holds its stone).
+  const scarf = uBuilt == null && !user.mega ? speedOf(ub, 32, 1.1, true) : null;
   if (scarf != null && scarf > aNone) return { factor: 0.8, note: `${u} with a Choice Scarf (${scarf} Speed) outspeeds ${a} (${aNone}): boosted the same turn` };
   if (ctx.trickRoom !== false) {
     if (uNone < aNone) return { factor: 0.7, note: `under Trick Room ${u} (${uNone} Speed) moves before ${a} (${aNone}): boosted the same turn` };
@@ -447,7 +456,7 @@ export function speedPlan(user: TechMon, target: number): { spe: number; nature:
   const now = user.sp?.spe ?? 0;
   const spent = Object.values(user.sp ?? {}).reduce<number>((n, v) => n + (v ?? 0), 0);
   const free = 66 - spent;
-  const scarf = user.items[0] === 'Choice Scarf';
+  const scarf = !user.mega && user.items[0] === 'Choice Scarf';
   const own = natureMultiplier(user.nature ?? null, 'spe') as 1.1 | 1 | 0.9;
   const tries: { nature: string | null; mult: 1.1 | 1 | 0.9 }[] = [{ nature: null, mult: own }, ...(own < 1.1 ? [{ nature: user.stats.atk >= user.stats.spa ? 'Jolly' : 'Timid', mult: 1.1 as const }] : [])];
   for (const within of [true, false])
@@ -491,7 +500,7 @@ export function allyTechs(user: TechMon, ally: TechMon, ctx: TechContext = {}): 
   const out: Tech[] = [];
   const userAbilities = user.abilities.length ? user.abilities : [null];
   const allyAbilities = ally.abilities.length ? ally.abilities : [null];
-  const allyItems = ally.items.length ? ally.items : [null];
+  const allyItems = heldItems(ally);
   // Only items that can react to what each kind of tech does (a search tries every pair: no wasted combinations).
   const itemsFor = (...on: GenReaction['on'][]) => allyItems.filter((i) => i === null || on.some((o) => has(i, o)));
   const hitItems = itemsFor('hit', 'resetDrops');
@@ -668,7 +677,7 @@ export function selfTechs(mon: TechMon, ctx: TechContext = {}): Tech[] {
   if (!meta) return [];
   const out: Tech[] = [];
   const abilities = mon.abilities.length ? mon.abilities : [null];
-  const items = mon.items.length ? mon.items : [null];
+  const items = heldItems(mon);
   const tech = (t: Omit<Tech, 'user' | 'ally' | 'pieces' | 'damage'>, pieces: Tech['pieces']) =>
     out.push({ ...t, user: mon.slug, ally: mon.slug, damage: 0, gain: Math.round(t.gain * 100) / 100, pieces });
   const redirect = mon.moves.find((m) => REDIRECTION.has(m.name));
