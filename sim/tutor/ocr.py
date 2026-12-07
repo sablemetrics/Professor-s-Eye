@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple, TypedDict
+from typing import Dict, List, Optional, Tuple, TypedDict
 
 HERE = Path(__file__).resolve().parent
 BIN = HERE / ".build" / "ocr"
@@ -66,21 +66,22 @@ def _tesseract() -> str:
     return exe
 
 
-def _text_mask(image: Path, width: int = 1280) -> bytes:
+def _text_mask(image: Path, width: int = 1280, white: int = 140) -> bytes:
     """The frame's near-white pixels (the game's text) as black on white, `width` wide (PGM): tesseract
-    can't find white text on the busy battle scenes, but reads it once everything else is gone."""
+    can't find white text on the busy battle scenes, but reads it once everything else is gone. `white`: how light a
+    pixel must be (a pale panel behind the text needs more)."""
     import numpy as np  # the tutor's one dependency, only needed here and in preview / streamer
     raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(image), "-vf", f"scale={width}:-2",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     im = np.frombuffer(raw, np.uint8).reshape(-1, width, 3).astype(np.int16)
     lo, hi = im.min(axis=2), im.max(axis=2)
-    text = (lo > 140) & (hi - lo < 60)  # tuned on 81 recorded frames against Vision
+    text = (lo > white) & (hi - lo < 60)  # 140: tuned on 81 recorded frames against Vision
     return f"P5 {width} {im.shape[0]} 255\n".encode() + np.where(text, 0, 255).astype(np.uint8).tobytes()
 
 
-def _read_tesseract(image: Path) -> List[Text]:
+def _read_tesseract(image: Path, white: int = 140) -> List[Text]:
     """tesseract's words grouped back into its lines (sparse text: game screens are scattered panels)."""
-    out = subprocess.run([_tesseract(), "stdin", "stdout", "--psm", "11", "tsv"], input=_text_mask(image),
+    out = subprocess.run([_tesseract(), "stdin", "stdout", "--psm", "11", "tsv"], input=_text_mask(image, white=white),
                          capture_output=True, check=True).stdout.decode("utf-8", "replace")
     rows = [r.split("\t") for r in out.splitlines()]
     if not rows:
@@ -110,10 +111,30 @@ def _read_tesseract(image: Path) -> List[Text]:
     return found
 
 
-def read(image: Path) -> List[Text]:
-    """Every text line in the image with its confidence and box, top to bottom."""
+def digits(cells: List[np.ndarray]) -> List[Optional[str]]:
+    """Tesseract only: the number in each cell (small text masks, black on white, all the same size), read in one
+    call as a stack, digits only. Each number goes to the cell its height falls in (None: nothing read there)."""
+    import numpy as np
+    h = cells[0].shape[0]
+    sheet = np.vstack(cells).astype(np.uint8)
+    out = subprocess.run([_tesseract(), "stdin", "stdout", "--psm", "6", "-c", "tessedit_char_whitelist=0123456789", "tsv"],
+                         input=f"P5 {sheet.shape[1]} {sheet.shape[0]} 255\n".encode() + sheet.tobytes(),
+                         capture_output=True, check=True).stdout.decode("utf-8", "replace")
+    found: List[Optional[str]] = [None] * len(cells)
+    rows = [r.split("\t") for r in out.splitlines()]
+    col = {k: i for i, k in enumerate(rows[0])} if rows else {}
+    for r in rows[1:]:
+        if len(r) == len(col) and r[col["level"]] == "5" and r[col["text"]].strip().isdigit():
+            i = (int(r[col["top"]]) + int(r[col["height"]]) // 2) // h
+            if 0 <= i < len(cells):
+                found[i] = (found[i] or "") + r[col["text"]].strip()
+    return found
+
+
+def read(image: Path, white: int = 140) -> List[Text]:
+    """Every text line in the image with its confidence and box, top to bottom. `white` (Tesseract): see _text_mask."""
     if backend() == "tesseract":
-        found = _read_tesseract(image)
+        found = _read_tesseract(image, white)
     else:
         found = json.loads(subprocess.run([str(_binary()), "ocr", str(image)], capture_output=True, text=True, check=True).stdout)
     return sorted(found, key=lambda t: (round(t["y"], 2), t["x"]))

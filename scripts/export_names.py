@@ -7,7 +7,8 @@ Only names and types (pokemon: id, name, slug, form, type1, type2, is_mega; item
 name, slug): the reader snaps OCR slips to them. Run it again when Sablemetrics adds Pokémon or moves.
 
 Also sim/dex.json, the bundled snapshot of the game data View Opponent's Team works its calcs from: each
-Pokémon's base stats, which stone makes which Mega (and its ability), and learnsets (to tell a nickname by its moves).
+Pokémon's base stats and abilities, which stone makes which Mega (and its ability), and learnsets (to tell a nickname
+by its moves and ability).
 
 (The server reads the shared database directly for the pages and, when there is one, for View Opponent's Team:
 server/src/sharedDb.ts. sim/dex.json is the snapshot bundled with the app for a computer without the database yet.)
@@ -88,6 +89,9 @@ os.replace(tmp, OUT)
 print(f"saved {OUT.relative_to(HERE)} ({OUT.stat().st_size // 1024} KB)")
 
 src.row_factory = sqlite3.Row
+abilities = {}
+for r in src.execute("SELECT pa.pokemon_id, a.name FROM pokemon_abilities pa JOIN abilities a ON a.id = pa.ability_id ORDER BY a.name"):
+    abilities.setdefault(r[0], []).append(r[1])
 mons = []
 for r in src.execute(
     """SELECT p.id, p.slug, p.name, p.form, p.type1, p.type2, p.hp, p.atk, p.def, p.spa, p.spd, p.spe, p.is_mega,
@@ -97,7 +101,7 @@ for r in src.execute(
        FROM pokemon p LEFT JOIN pokemon b ON b.id = p.mega_base_id LEFT JOIN items i ON i.id = p.mega_stone_item_id
        ORDER BY p.id"""):
     m = {"slug": r["slug"], "name": r["name"], "form": r["form"], "types": [t for t in (r["type1"], r["type2"]) if t],
-         "base": {k: r[k] for k in ("hp", "atk", "def", "spa", "spd", "spe")}}
+         "base": {k: r[k] for k in ("hp", "atk", "def", "spa", "spd", "spe")}, "abilities": abilities.get(r["id"], [])}
     if r["is_mega"]:
         m.update(megaOf=r["base"], stone=r["stone"], ability=r["ability"])
     mons.append(m)

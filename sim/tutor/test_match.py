@@ -137,4 +137,4 @@ t.feed({**classify_lines(["Go! Gholdengo!"]), "t": 1.0})
 t.feed({**classify(cmd), "t": 2.0})
 t.feed({**classify(cmd + box("Gholdengo", 0.34, 159)), "t": 2.5})
 assert t.log[-1]["hp"].get("you:Gholdengo") == 90.3, t.log[-1]["hp"]
-print("live tutor match self-check OK")
+print("match self-check OK")

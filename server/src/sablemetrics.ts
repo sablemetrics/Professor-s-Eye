@@ -51,8 +51,8 @@ export function sablemetricsPython(b: Sablemetrics): string | null {
 export function tutorCommand(python: string, b: Sablemetrics) {
   const botPython = sablemetricsPython(b);
   return (args: string[]): { cmd: string; args: string[] } => {
-    // BillBot's review of a recording, and Live Tutor (its advice is BillBot's): run by BillBot's Python.
-    if (botPython && b.dir && ((args[0] === 'log' && args.includes('--team')) || args[0] === 'live')) {
+    // BillBot's review of a recording: run by BillBot's Python.
+    if (botPython && b.dir && args[0] === 'log' && args.includes('--team')) {
       const boot = `import sys, runpy; sys.path.insert(0, ${JSON.stringify(b.dir)}); sys.argv = ["sim", *sys.argv[1:]]; runpy.run_module("sim", run_name="__main__", alter_sys=True)`;
       return { cmd: botPython, args: ['-c', boot, 'tutor', ...args] };
     }

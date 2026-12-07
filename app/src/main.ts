@@ -76,6 +76,7 @@ async function start() {
     probe.once('listening', () => probe.close(() => done(true))).listen(3002, '127.0.0.1');
   });
   const address = await server.listen({ host: '127.0.0.1', port: free ? 3002 : 0 });
+  (await import('../../server/src/gameData')).pullIfDue(); // the published database's game data, when missing or not checked lately
   allowCapture();
 
   win = new BrowserWindow({

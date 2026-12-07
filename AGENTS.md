@@ -22,13 +22,13 @@ says when a match starts / ends and each turn's time. After a recording: compres
 
 - `shared/` (shared code): types and game mechanics; Professor's Eye uses `shared/src/tutor.ts`, the damage engine and a few types.
 - `server/`: `app.ts` (buildServer), `platform.ts` (each OS: Python path, compress, open folder, folder
-  picker), `sablemetrics.ts` (optional companion link, off when nothing is installed), `sharedDb.ts` (the game database read directly, read-only, when one is in the data folder: formats, the Pokémon index and translated names via `readOnly.ts`, and View Opponent's Team's game data; `sim/dex.json` is the bundled fallback), `routes/teamFolder.ts` (saved teams in the data folder's `Teams/`),
+  picker), `sablemetrics.ts` (optional companion link, off when nothing is installed), `sharedDb.ts` (the game database read directly, read-only, when one is in the data folder: formats, the Pokémon index and translated names via `readOnly.ts`, and View Opponent's Team's game data; `sim/dex.json` is the bundled fallback), `gameData.ts` (the published database, github.com/sablemetrics/database's `data/` CSV files from the Pokedex app, pulled as they are into the data folder's `Database/data/` at start and read directly by the reader (`sim/db.py`, `PROFEYE_GAME_DATA`) and View Opponent's Team; first choice for game data), `routes/teamFolder.ts` (saved teams in the data folder's `Teams/`),
   `paths.ts` (`PROFEYE_ROOT`, `PROFEYE_DATA_DIR`), `routes/tutor.ts` + `routes/web.ts`.
 - `web/`: `App.tsx`, `main.tsx`, `components/ToolsTabs.tsx` (the tabs), the pages, `MatchScreen.tsx`, `ui.tsx`, `lib/*` and `index.css`.
 - `app/`: `main.ts`, `reader.ts` (the reader's Python: finds Python 3.10+, keeps a venv with numpy in the
   user data folder), `build.mjs` (esbuild bundle with the server inside; ffmpeg / ffprobe for this OS into
   `dist/bin`; the Apple Vision helper on a Mac).
-- `sim/` (Python, not a workspace): `tutor/` (the reader); `names.db` from `scripts/export_names.py`.
+- `sim/` (Python, not a workspace): `tutor/` (the reader); `db.py` (its game data: the pulled published CSVs, else the shared database, else `names.db` / `dex.json` from `scripts/export_names.py`).
 
 ## Commands
 

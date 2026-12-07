@@ -125,10 +125,6 @@ describe("Professor's Eye's server", () => {
     expect(review.args.slice(0, 1)).toEqual(['-c']);
     expect(review.args[1]).toContain(JSON.stringify(dir));
     expect(review.args.slice(2)).toEqual(['tutor', 'log', '/r/game.mp4', '--team', '3']);
-    // Live Tutor's advice is BillBot's: BillBot's Python runs it too.
-    const live = run(['live', '--practice-only', '--port', '8790']);
-    expect(live.cmd).toContain(path.join(dir, 'sim', '.venv'));
-    expect(live.args.slice(2)).toEqual(['tutor', 'live', '--practice-only', '--port', '8790']);
     // Without BillBot the reader does it (and says the review needs BillBot).
     expect(tutorCommand('/profeye/python', { dir: null })(['log', '/r/g.mp4', '--team', '3']).cmd).toBe('/profeye/python');
   });

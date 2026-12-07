@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, mbPerMinute, parsePaste, recordingQuality, slotsFromPaste } from '@sablemetrics/shared';
-import type { DexIndex, SavedTeamSummary, TutorGameLog, TutorRecording, TutorReviewJob, TutorSpeedClue, TutorStatus, TutorUpload, TutorWatchState } from '@sablemetrics/shared';
+import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, mbPerMinute, recordingQuality } from '@sablemetrics/shared';
+import type { TutorGameLog, TutorRecording, TutorReviewJob, TutorSpeedClue, TutorStatus, TutorUpload, TutorWatchState } from '@sablemetrics/shared';
 import type { Signatures } from '../lib/streamer';
-import { ApiError, bumpDataVersion, getJson, sendJson, useApi } from '../lib/api';
-import { teamParam } from '../lib/localStore';
-import { saveTeamByName } from '../lib/teamFolder';
+import { ApiError, getJson, invalidateApi, sendJson, useApi } from '../lib/api';
+import type { MyTeam } from './MyTeam';
 import { dateTime } from '../lib/fmt';
 import { useFormat } from '../lib/format';
 import { narrate } from '../lib/turnLog';
@@ -14,18 +13,17 @@ import { OpponentTeam } from './OpponentTeam';
 import { TurnNotes } from './TurnNotes';
 import { ClipMaker } from './ClipMaker';
 import { linkTarget } from '../lib/notes';
-import { useRoute } from '../lib/router';
+import { href, useRoute } from '../lib/router';
+import { load, save } from '../lib/storage';
 
 /**
- * The Switch screen and your recorded matches, shared by Learn › Match Recorder (records only: no
- * tutor) and Learn › Live Tutor (practice / casual: the tutor's panel beside the game).
+ * The Switch screen (Match Recorder: records only, no advice) and your recorded matches (Match Viewer).
  */
 
 export const INPUT = 'w-full rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-sm';
 export const PRIMARY =
   'rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:bg-accent-strong disabled:opacity-50';
 export const SUBTLE = 'rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-ink-2 hover:bg-surface disabled:opacity-50';
-export const pct = (x: number) => `${Math.round(x * 100)}%`;
 export const mb = (n: number) => `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
 
 /** Poll `url` every `ms` while `on`; the latest response (or error). */
@@ -51,7 +49,14 @@ export function usePoll<T>(url: string, ms: number, on = true) {
 }
 
 const DEVICE_KEY = 'sablemetrics.tutor.device';
-const FRAME_MS = 500; // frames sent to the tutor: 2 a second, like its own capture
+const FRAME_MS = 500; // frames sent to the match detector: 2 a second
+
+const VOLUME_KEY = 'sablemetrics.tutor.volume';
+/** The Switch screen's volume, 0–1 (remembered; full when never set). */
+const savedVolume = () => {
+  const v = Number(load(VOLUME_KEY) ?? 1);
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
+};
 
 const STREAMER_KEY = 'sablemetrics.streamerMode';
 const savedStreamer = () => {
@@ -72,28 +77,39 @@ const savedDevice = () => {
 };
 
 /**
+ * The cameras to try, best first: the one picked in the menu, then a capture card by name, then any
+ * camera that isn't a laptop / phone / virtual one (OBS Virtual Camera and the like show OBS, not the
+ * Switch), then the rest. Trying them in turn means a remembered device that won't open (a virtual
+ * camera with nothing behind it) can't leave the screen stuck off.
+ */
+export function cameraOrder<T extends { deviceId: string; label: string }>(cams: T[], wanted: string): T[] {
+  const order = [
+    cams.find((d) => d.deviceId === wanted),
+    cams.find((d) => /hagibis|capture|usb video|cam link|elgato/i.test(d.label)),
+    cams.find((d) => !/facetime|built-in|iphone|virtual/i.test(d.label)),
+    ...cams,
+  ];
+  return [...new Set(order.filter((d): d is T => !!d))];
+}
+
+/**
  * The Switch screen: the capture card as a camera in the browser (video + the card's audio, with the
- * voice processing off so game sound stays clean), full screen with the tutor's panel beside it.
- * While the tutor reads "this screen", a frame goes to it every FRAME_MS (skipped while the last
- * is still uploading). Needs a secure page (localhost on the Mac the card is plugged into).
+ * voice processing off so game sound stays clean), full screen. While Auto-record's detector reads
+ * the screen, a frame goes to it every FRAME_MS (skipped while the last is still uploading). Needs
+ * a secure page (localhost on the computer the card is plugged into).
  */
 export function SwitchScreen({
   on,
   onChange,
-  sending,
   watching,
   onWatch,
   recording,
   onRecorded,
   quality = DEFAULT_RECORDING_QUALITY,
-  toolbar,
-  panel,
 }: {
   on: boolean;
   onChange: (on: boolean) => void;
-  /** The Live Tutor reads this screen. */
-  sending: boolean;
-  /** The Auto Match Recorder's detector is on (it reads this screen too). */
+  /** The Auto Match Recorder's detector is on (it reads this screen). */
   watching: boolean;
   onWatch: (on: boolean) => void;
   /** The recording being made (server side), if any. */
@@ -101,9 +117,6 @@ export function SwitchScreen({
   onRecorded: () => void;
   /** The Recording quality setting (TutorStatus.quality); the slider under the screen changes it. */
   quality?: number;
-  /** Tutor controls, shown in the screen's own bar (so they work in full screen). */
-  toolbar?: ReactNode;
-  panel?: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -111,9 +124,15 @@ export function SwitchScreen({
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [wanted, setWanted] = useState(savedDevice); // picked in the menu (or remembered)
   const [device, setDevice] = useState(''); // the one open
-  const [muted, setMuted] = useState(false);
-  // Streamer Mode: cover the picture (and the tutor's panel) whenever the game shows the player's plans.
-  // Only what's on screen: recordings and the frames the tutor / recorder read come from the stream itself.
+  const [volume, setVolumeState] = useState(savedVolume);
+  const [muted, setMuted] = useState(volume === 0);
+  const setVolume = (v: number) => {
+    setVolumeState(v);
+    setMuted(v === 0);
+    save(VOLUME_KEY, String(v));
+  };
+  // Streamer Mode: cover the picture whenever the game shows the player's plans.
+  // Only what's on screen: recordings and the frames the detector reads come from the stream itself.
   const [streamer, setStreamerState] = useState(savedStreamer);
   const [covered, setCovered] = useState(true);
   const setStreamer = (v: boolean) => {
@@ -141,21 +160,28 @@ export function SwitchScreen({
           all = await navigator.mediaDevices.enumerateDevices();
         }
         const cams = all.filter((d) => d.kind === 'videoinput');
-        const cam =
-          cams.find((d) => d.deviceId === wanted) ??
-          cams.find((d) => /hagibis|capture|usb video|cam link|elgato/i.test(d.label)) ??
-          cams.find((d) => !/facetime|built-in|iphone/i.test(d.label)) ??
-          cams[0];
-        if (!cam) throw new Error('No capture card found: is it plugged in?');
-        const mic = all.find((d) => d.kind === 'audioinput' && (d.groupId === cam.groupId || d.label === cam.label));
-        opened = await navigator.mediaDevices.getUserMedia({
-          video: { deviceId: { exact: cam.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
-          audio: mic
-            ? { deviceId: { exact: mic.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-            : false,
-        });
-        if (cancelled) return opened.getTracks().forEach((t) => t.stop());
-        setDevices(cams);
+        if (!cancelled) setDevices(cams); // the menu stays usable even if none of them opens
+        const order = cameraOrder(cams, wanted);
+        if (!order.length) throw new Error('No capture card found: is it plugged in?');
+        let cam: MediaDeviceInfo | undefined;
+        let failed: string | null = null;
+        for (const c of order) {
+          const mic = all.find((d) => d.kind === 'audioinput' && (d.groupId === c.groupId || d.label === c.label));
+          try {
+            opened = await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: c.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+              audio: mic
+                ? { deviceId: { exact: mic.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+                : false,
+            });
+            cam = c;
+            break;
+          } catch (e) {
+            failed ??= `Couldn't open ${c.label || 'that camera'} (${e instanceof Error ? e.message : String(e)})`;
+            if (c === order[order.length - 1]) throw new Error(failed, { cause: e });
+          }
+        }
+        if (cancelled || !opened || !cam) return opened?.getTracks().forEach((t) => t.stop());
         setDevice(cam.deviceId);
         try {
           localStorage.setItem(DEVICE_KEY, cam.deviceId);
@@ -163,7 +189,7 @@ export function SwitchScreen({
           /* storage unavailable: pick it again next time */
         }
         setStream(opened);
-        setError(null);
+        setError(failed && `${failed}: showing ${cam.label || 'another camera'} instead.`);
       } catch (e) {
         if (!cancelled) {
           setError(e instanceof Error ? e.message : String(e));
@@ -181,11 +207,13 @@ export function SwitchScreen({
   useEffect(() => {
     if (video.current) video.current.srcObject = stream;
   }, [stream]);
-
-  // Frames for the tutor and / or the match detector.
-  const reading = sending || watching;
   useEffect(() => {
-    if (!reading || !stream) return;
+    if (video.current) video.current.volume = volume;
+  }, [volume, stream]);
+
+  // Frames for the match detector.
+  useEffect(() => {
+    if (!watching || !stream) return;
     const canvas = document.createElement('canvas');
     let busy = false;
     const t = setInterval(() => {
@@ -207,9 +235,9 @@ export function SwitchScreen({
       );
     }, FRAME_MS);
     return () => clearInterval(t);
-  }, [reading, stream]);
+  }, [watching, stream]);
 
-  // Full screen (the box: game + tutor panel + this bar); Exit is in the bar too, not only Esc.
+  // Full screen (the box: game + this bar); Exit is in the bar too, not only Esc.
   const [full, setFull] = useState(false);
   useEffect(() => {
     const onFs = () => setFull(document.fullscreenElement === box.current);
@@ -339,25 +367,31 @@ export function SwitchScreen({
   // A match you stop by hand isn't restarted until the next one.
   const [phase, setPhase] = useState<TutorWatchState['phase'] | null>(null);
   const [boxTeam, setBoxTeam] = useState<TutorWatchState['box'] | null>(null);
-  // The Box team is saved into your saved teams (the shared Teams/ folder) whenever what's read changes. Needs the
-  // Pokémon data (/api/dex, from Sablemetrics when it's running).
-  const dex = useApi<DexIndex>('/api/dex'); // Professor's Eye has none: no Team Builder there
-  const [boxSaved, setBoxSaved] = useState<string | null>(null);
-  const boxKey = boxTeam?.team ? `${boxTeam.team}\n${boxTeam.paste}` : null;
+  // The server saves the team read (the Box or a team summary) in the shared Teams/ folder under its name, updating
+  // the team of that name. The Teams tab reads them again on each change; "Team Registered" shows once per team.
+  const registeredName = boxTeam?.saved?.team ?? null;
   useEffect(() => {
-    if (!boxTeam?.team || !dex.data || !boxTeam.slots.some((x) => x.species)) return;
-    const { slots } = slotsFromPaste(parsePaste(boxTeam.paste, { championsOnly: true }), dex.data);
-    if (!slots.length) return;
-    // Into your saved teams (the shared Teams/ folder, so every app sees it; else this browser).
-    saveTeamByName(boxTeam.team, slots.slice(0, 6), 'Imported from Pokémon Champions’ Box by the Match Recorder.')
-      .then((t) => {
-        setBoxSaved(t.name);
-        bumpDataVersion();
-      })
-      .catch(() => {
-        /* not saved (storage full or blocked): the paste file is still in the recordings folder */
-      });
-  }, [boxKey, dex.data]);
+    if (registeredName) invalidateApi('/api/my-teams');
+  }, [registeredName, boxTeam?.paste]);
+  const [registered, setRegistered] = useState<{ name: string; updated: boolean } | null>(null);
+  useEffect(() => {
+    if (!registeredName || announced.has(registeredName)) return;
+    announced.add(registeredName);
+    // New (its file made during this read) or one already saved under that name, updated.
+    const since = Date.now() - 15_000;
+    getJson<MyTeam[]>('/api/my-teams').then(
+      (teams) => {
+        const made = teams.find((x) => x.name === registeredName)?.createdAt;
+        setRegistered({ name: registeredName, updated: !!made && Date.parse(made) < since });
+      },
+      () => setRegistered({ name: registeredName, updated: false }),
+    );
+  }, [registeredName]);
+  useEffect(() => {
+    if (!registered) return;
+    const t = setTimeout(() => setRegistered(null), 5000);
+    return () => clearTimeout(t);
+  }, [registered]);
   const auto = useRef({ on: false, starting: false, skip: false });
   useEffect(() => {
     if (!watching || !stream) return setPhase(null);
@@ -394,7 +428,7 @@ export function SwitchScreen({
   return (
     <Card
       title="Switch screen"
-      subtitle="Play from here: the capture card’s picture and sound, with the tutor beside it."
+      subtitle="Play from here: the capture card’s picture and sound."
       action={
         <button type="button" className={on ? SUBTLE : PRIMARY} disabled={!supported} onClick={() => onChange(!on)}>
           {on ? 'Turn off' : 'Show the Switch'}
@@ -403,10 +437,10 @@ export function SwitchScreen({
     >
       <div
         ref={box}
-        className={`grid gap-3 bg-surface ${panel ? 'lg:grid-cols-[minmax(0,1fr)_22rem]' : ''} [&:fullscreen]:h-screen [&:fullscreen]:grid-rows-[auto_minmax(0,1fr)] [&:fullscreen]:p-3`}
+        className="grid gap-3 bg-surface [&:fullscreen]:h-screen [&:fullscreen]:grid-rows-[auto_minmax(0,1fr)] [&:fullscreen]:p-3"
       >
-        <div className={`flex flex-wrap items-center gap-2 ${panel ? 'lg:col-span-2' : ''}`}>
-          {toolbar}
+        {registered && <TeamRegistered name={registered.name} updated={registered.updated} onClose={() => setRegistered(null)} />}
+        <div className="flex flex-wrap items-center gap-2">
           {on && (
             <button type="button" className={recordingHere ? PRIMARY : SUBTLE} onClick={recordingHere ? stopByHand : () => void record()}>
               {recordingHere ? (
@@ -420,12 +454,12 @@ export function SwitchScreen({
           )}
           <label
             className="flex items-center gap-2 text-xs text-ink-2"
-            title="Starts recording when a match starts and stops after it ends. Records only: no advice. While it's on, opening a team in your Box imports it (scroll through the six to read every build)."
+            title="Starts recording when a match starts and stops after it ends. Records only: no advice. While it's on, opening a team in your Box imports it (scroll through the six to read every build), and so does a team's summary in Battle Teams or Share Your Battle Teams."
           >
             <input type="checkbox" checked={watching} disabled={!on && !watching} onChange={(e) => onWatch(e.target.checked)} />
             Auto-record matches
           </label>
-          {watching && on && boxTeam && <BoxImport box={boxTeam} savedTo={boxSaved} />}
+          {watching && on && boxTeam && <BoxImport box={boxTeam} />}
           {watching && on && (
             <span className="text-xs text-ink-3">
               {phase === 'preview' || phase === 'battle'
@@ -452,9 +486,10 @@ export function SwitchScreen({
               {popup ? 'Close stream window' : 'Stream window'}
             </button>
           )}
+          {on && error && <span className="text-xs text-ink-3">{error}</span>}
           <span className="flex-1" />
-          {on && devices.length > 1 && (
-            <select className={`${INPUT} w-auto`} value={device} onChange={(e) => setWanted(e.target.value)} aria-label="Capture device">
+          {devices.length > 1 && (
+            <select className={`${INPUT} w-auto`} value={on && device ? device : wanted} onChange={(e) => setWanted(e.target.value)} aria-label="Capture device">
               {devices.map((d) => (
                 <option key={d.deviceId} value={d.deviceId}>
                   {d.label || 'Camera'}
@@ -463,9 +498,22 @@ export function SwitchScreen({
             </select>
           )}
           {on && (
-            <button type="button" className={SUBTLE} onClick={() => setMuted(!muted)}>
-              {muted ? 'Unmute' : 'Mute'}
-            </button>
+            <span className="flex items-center gap-2">
+              <button type="button" className={SUBTLE} onClick={() => (muted && volume === 0 ? setVolume(1) : setMuted(!muted))}>
+                {muted ? 'Unmute' : 'Mute'}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                aria-label="Volume"
+                aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
+                className="w-24"
+                onChange={(e) => setVolume(Number(e.target.value))}
+              />
+            </span>
           )}
           {(on || full) && (
             <button type="button" className={SUBTLE} onClick={fullscreen}>
@@ -491,12 +539,6 @@ export function SwitchScreen({
             </p>
           )}
         </div>
-        {panel && (
-          <div className="relative min-h-0 overflow-auto">
-            {panel}
-            {hideNow && <div className="absolute inset-0 bg-surface" aria-hidden="true" />}
-          </div>
-        )}
       </div>
       <RecordingQuality
         value={quality}
@@ -511,7 +553,6 @@ export function SwitchScreen({
         </p>
       )}
       {recError && <p className="mt-2 text-xs text-ink-2">{recError}</p>}
-      {sending && on && <p className="mt-2 text-xs text-ink-3">The tutor is reading this screen.</p>}
     </Card>
   );
 }
@@ -561,20 +602,72 @@ export function StreamView({ stream, covered, deviceId, win }: { stream: MediaSt
   );
 }
 
-/** The team read from Pokémon Champions' Box screen, and where it's saved (exported for tests). */
-export function BoxImport({ box, savedTo }: { box: NonNullable<TutorWatchState['box']>; savedTo?: string | null }) {
+/**
+ * The team read from Pokémon Champions' Box screen or a team summary (Battle Teams, Share Your Battle Teams: no stat
+ * points there, so no slot has `sp`), and where it's saved (exported for tests).
+ */
+export function BoxImport({ box }: { box: NonNullable<TutorWatchState['box']> }) {
+  const savedTo = box.saved?.team;
   const n = box.slots.length;
+  const summary = box.slots.every((s) => !s.sp);
+  const known = box.slots.filter((s) => s.species).length;
   return (
     <span className="text-xs text-ink-2" title={box.paste}>
-      Box team <b className="text-ink">{box.team ?? '?'}</b>: {box.complete} of {n} build{n === 1 ? '' : 's'} read
-      {box.complete < n ? ' (scroll through the rest)' : ''}
-      {savedTo || box.saved ? ` · saved${savedTo ? ` to Team Builder “${savedTo}”` : ''}${box.saved ? ` (${box.saved.file})` : ''}` : ''}
+      {summary ? (
+        <>
+          Team <b className="text-ink">{box.team ?? '?'}</b>: {known} of {n} Pokémon read
+        </>
+      ) : (
+        <>
+          Box team <b className="text-ink">{box.team ?? '?'}</b>: {box.complete} of {n} build{n === 1 ? '' : 's'} read
+          {box.complete < n ? ' (scroll through the rest)' : ''}
+        </>
+      )}
+      {savedTo ? (
+        <>
+          {' · saved in '}
+          <a className="text-accent hover:underline" href={href('/tools/teams')}>
+            Teams
+          </a>
+          {` as “${savedTo}”`}
+        </>
+      ) : box.saved ? (
+        ` · saved (${box.saved.file})`
+      ) : (
+        ''
+      )}
     </span>
   );
 }
 
+/** "Team Registered": a team read from the game was saved in Teams (shown for a few seconds; exported for tests). */
+// ponytail: the teams already announced this session, outside the screen so coming back to Match Recorder (the reader
+// still holding the last team) doesn't announce it again.
+const announced = new Set<string>();
+
+/** The notice when Auto-record saves a team: Team Registered (a new one) or Team Updated (one already saved by that name). */
+export function TeamRegistered({ name, updated = false, onClose }: { name: string; updated?: boolean; onClose: () => void }) {
+  return (
+    <div role="status" aria-live="polite" className="fixed bottom-4 right-4 z-50 flex max-w-xs items-start gap-3 rounded-xl border border-line bg-surface p-3 text-sm shadow-lg">
+      <div>
+        <p className="font-semibold">{updated ? 'Team Updated' : 'Team Registered'}</p>
+        <p className="text-ink-2">
+          “{name}” is {updated ? 'updated' : 'saved'} in{' '}
+          <a className="text-accent hover:underline" href={href('/tools/teams')}>
+            Teams
+          </a>
+          .
+        </p>
+      </div>
+      <button type="button" className="text-ink-3 hover:text-ink" aria-label="Close" onClick={onClose}>
+        ×
+      </button>
+    </div>
+  );
+}
+
 /**
- * The Recording quality slider under the Switch screen (Match Recorder, Live Tutor), Best quality … Most compressed
+ * The Recording quality slider under the Switch screen (Match Recorder), Best quality … Most compressed
  * (saved on the server; new recordings and Compress use it). Exported for tests.
  */
 export function RecordingQuality({ value, onSave }: { value: number; onSave: (q: number) => void }) {
@@ -607,7 +700,7 @@ export function RecordingQuality({ value, onSave }: { value: number; onSave: (q:
         <b className="text-ink">{step.label}</b>
         {q === DEFAULT_RECORDING_QUALITY && ' (default)'}: ~{step.kbps >= 1000 ? `${step.kbps / 1000} Mbit/s` : `${step.kbps} kbit/s`}, about{' '}
         {mbPerMinute(step.kbps)} MB a minute
-        {q > DEFAULT_RECORDING_QUALITY && '. Small text may blur, which can make Analyse with BillBot less accurate'}
+        {q > DEFAULT_RECORDING_QUALITY && '. Small text may blur, which can make the turn log less accurate'}
       </span>
     </div>
   );
@@ -616,20 +709,6 @@ export function RecordingQuality({ value, onSave }: { value: number; onSave: (q:
 /** Turn the Auto Match Recorder's detector on / off. */
 export const setWatching = (on: boolean, done: () => void) =>
   void sendJson('POST', '/api/tutor/watch', { on }).catch(() => {}).finally(done);
-
-export function TeamSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const teams = useApi<SavedTeamSummary[]>('/api/saved-teams').data ?? [];
-  return (
-    <select className={INPUT} value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="">No team (no BillBot pick)</option>
-      {teams.map((t) => (
-        <option key={t.id} value={`local:${t.id}`}>
-          {t.name}
-        </option>
-      ))}
-    </select>
-  );
-}
 
 /** Your recordings: watch, review, favorite, delete (exported for tests). */
 const CHUNK = 16 * 1024 * 1024;
@@ -699,11 +778,10 @@ function RecordBar({ recs }: { recs: TutorRecording[] }) {
   );
 }
 
-/** Tools › Match Viewer's list of recordings (watch, turn log, BillBot's review, manage). */
+/** Tools › Match Viewer's list of recordings (watch, turn log, manage). */
 export function Recordings({ status, onChange }: { status: TutorStatus | null; onChange: () => void }) {
   const { format } = useFormat();
   const [importing, setImporting] = useState<string | null>(null);
-  const [team, setTeam] = useState('');
   // A note's link opens its recording at its moment (#/tools/viewer?file=…&t=…).
   const target = linkTarget(useRoute());
   const [open, setOpen] = useState<string | null>(target?.file ?? null);
@@ -714,7 +792,6 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
   const [q, setQ] = useState('');
   const review = status?.review ?? null;
   const reviewing = !!review && !review.finishedAt;
-  const live = status?.live ?? null;
   const all = status?.recordings ?? [];
   // Search: file name, opponent, result and the Pokémon in it (every word must match).
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -764,11 +841,8 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
   const start = async (r: TutorRecording) => {
     setError(null);
     try {
-      await sendJson('POST', '/api/tutor/review', {
-        file: r.file,
-        ...(team && { team: teamParam(team) }),
-        ...(format && { format: format.id }),
-      });
+      // No team: the turn log only (a team would ask the companion engine for its review, which isn't shown).
+      await sendJson('POST', '/api/tutor/review', { file: r.file, ...(format && { format: format.id }) });
       setOpen(r.file);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e));
@@ -779,13 +853,10 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
   return (
     <Card
       title="Your recordings"
-      subtitle="Turn-by-turn log of a recorded game, and BillBot’s review of your moves when you pick your team."
+      subtitle="Turn-by-turn log of a recorded game."
     >
       <RecordBar recs={all} />
       <div className="mb-3 flex flex-wrap items-center gap-3">
-        <div className="w-full max-w-xs" title="Your team in these matches, for BillBot’s review of your moves">
-          <TeamSelect value={team} onChange={setTeam} />
-        </div>
         <label className={`${SUBTLE} cursor-pointer`}>
           Import a video…
           <input
@@ -872,10 +943,10 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                   type="button"
                   className={SUBTLE}
                   disabled={reviewing}
-                  title="Reads the whole recording: its turn log with turn times, and BillBot’s review of your moves when you pick your team"
+                  title="Reads the whole recording: its turn log with turn times"
                   onClick={() => start(r)}
                 >
-                  {reviewing && review?.file === r.file ? 'Analysing…' : r.reviewed ? 'Analyse again' : 'Analyse with BillBot'}
+                  {reviewing && review?.file === r.file ? 'Analysing…' : r.reviewed ? 'Analyse again' : 'Analyse'}
                 </button>
                 <button type="button" className={SUBTLE} onClick={() => setOpen(open === r.file ? null : r.file)}>
                   {open === r.file ? 'Hide' : 'Watch'}
@@ -904,11 +975,7 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                 <button
                   type="button"
                   className={SUBTLE}
-                  disabled={
-                    (reviewing && review?.file === r.file) ||
-                    (live?.source.kind === 'recording' && live.source.file === r.file) ||
-                    compressing.has(r.file)
-                  }
+                  disabled={(reviewing && review?.file === r.file) || compressing.has(r.file)}
                   onClick={() => remove(r)}
                 >
                   Delete
@@ -1098,6 +1165,7 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
           </div>
         )}
       </div>
+      {log && <YourTeam log={log} />}
       <PlaybackSpeed rate={rate} onRate={setRate} />
       {!rec.compressed && marks.length > 0 && (
         <p className="mt-1 text-xs text-ink-3">Jumping to turns is slow in this file: Compress it for instant jumps.</p>
@@ -1107,6 +1175,38 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
       <TurnNotes file={rec.file} marks={marks} now={now + LEAD_IN} onSeek={(t) => void seekTo(t - LEAD_IN, 'Loading your note…', current)} />
       {log && <GameLog log={log} />}
     </div>
+  );
+}
+
+/**
+ * The team you played this match with: the saved team (Teams) holding every one of your Pokémon the recording showed
+ * (server opponent.ts), else "Team Not Found". Asked again when your teams change. Exported for tests.
+ */
+export function YourTeam({ log }: { log: TutorGameLog }) {
+  const teams = useApi<unknown[]>('/api/my-teams');
+  const [team, setTeam] = useState<{ id: number; name: string } | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    sendJson<{ team: { id: number; name: string } | null }>('POST', '/api/my-teams/match', { log }).then(
+      (r) => live && setTeam(r.team),
+      () => live && setTeam(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [log, teams.data]);
+  if (team === undefined) return null;
+  return (
+    <p className="mt-2 text-sm text-ink-2">
+      Your team:{' '}
+      {team ? (
+        <a className="font-semibold text-accent hover:underline" href={href('/tools/teams')}>
+          {team.name}
+        </a>
+      ) : (
+        <span className="font-semibold text-ink-3">Team Not Found</span>
+      )}
+    </p>
   );
 }
 
@@ -1205,31 +1305,12 @@ function GameLog({ log }: { log: TutorGameLog }) {
             </div>
           ))}
       </div>
-      {log.review && (
-        <div>
-          <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-ink-3">BillBot’s review</h3>
-          {log.review.map((r) => (
-            <div key={r.turn} className={`mb-2 rounded-lg border px-3 py-2 ${r.turning_point ? 'border-accent' : 'border-line'}`}>
-              <b>Turn {r.turn}</b>{' '}
-              <span className="text-xs text-ink-3">
-                value {r.value >= 0 ? '+' : ''}
-                {r.value.toFixed(2)}
-                {r.turning_point && ' · turning point'}
-              </span>
-              {r.slots.map((s, i) => (
-                <div key={i}>
-                  {s.agree ? '✓' : '·'} {s.pokemon}: you {s.you ?? '?'}; BillBot {s.chosen}
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* A log may carry the companion engine's review (log.review, from a Mac with it installed): not shown here. */}
     </div>
   );
 }
 
-/** How far BillBot's analysis of a recording has got: the share of the video read, then its review of the moves. */
+/** How far the analysis of a recording has got: the share of the video read, then finishing the log. */
 function ReviewProgress({ job }: { job: TutorReviewJob }) {
   const p = job.progress;
   const pct = p && p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : null;
@@ -1237,7 +1318,7 @@ function ReviewProgress({ job }: { job: TutorReviewJob }) {
   const label = !p
     ? 'Starting: opening the video…'
     : p.stage === 'review'
-      ? 'Video read. BillBot is reviewing your moves turn by turn…'
+      ? 'Video read. Finishing the turn log…'
       : `Reading the video: ${mmss(p.done)} of ${mmss(p.total)}`;
   return (
     <div className="mt-1.5" role="status" aria-live="polite">

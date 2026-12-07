@@ -1,7 +1,7 @@
 import type { TutorEvent } from '@sablemetrics/shared';
 
 /**
- * A recorded match's turn log as sentences (Match Recorder / Live Tutor): each Pokémon's HP after
+ * A recorded match's turn log as sentences (Match Viewer): each Pokémon's HP after
  * its name when it acts ("Rillaboom (49%) used Wood Hammer"), the damage each move did, and causes
  * linked to their effects ("Rillaboom's Grassy Surge set up Grassy Terrain", "Gholdengo lost 10% of
  * its HP to its Life Orb (90%)", "Grassy Terrain restored 6% of Rillaboom's HP (86%)").

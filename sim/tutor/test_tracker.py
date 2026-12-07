@@ -1,4 +1,5 @@
-"""Self-check for the Live Tutor's battle-state tracker, advice and overlay on a synthetic stream
+"""Self-check for the battle-state tracker, its advice (BillBot's review, hidden in Professor's Eye) and the
+state server on a synthetic stream
 (no capture card or footage needed).
 
 Run:  sim/.venv/bin/python -m sim.tutor.test_tracker
@@ -9,7 +10,7 @@ import urllib.request
 from .. import db
 from .advice import advise
 from .frames import classify_lines as c
-from .live import require_opt_in, serve
+from .live import serve
 from .tracker import Tracker, turn_log
 
 STREAM = [
@@ -60,17 +61,11 @@ assert any(i["name"] == "Charizardite Y" for i in a["foes"][0]["likely"]["item"]
 order = [s["base"] for s in a["speed_order"]]
 assert order == sorted(order) and len(order) == 4, a["speed_order"]  # Trick Room: slowest first
 
-# The overlay page serves the state, and live advice needs the explicit opt-in.
+# The state server serves the state.
 srv = serve(lambda: {"state": snap, "advice": a, "log": turn_log(snap["log"])}, 0)
 port = srv.server_address[1]
 assert json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/state"))["state"]["turn"] == 3
-assert b"Practice / casual only" in urllib.request.urlopen(f"http://127.0.0.1:{port}/").read()
 srv.shutdown()
-try:
-    require_opt_in(False)
-    raise AssertionError("ran without the opt-in")
-except SystemExit as e:
-    assert "practice and casual play only" in str(e)
 
 # BillBot's pick at the tracked position: the battle rebuilt from your team's exact sets.
 from .advice import BillBotAdvisor, rebuild, battle_tag, review
@@ -191,4 +186,4 @@ log = [{"turn": 1, "trick_room": False, "events": [
 got = [(c["how"], [w["actor"] for w in c["order"]]) for c in speed_clues(log)]
 assert got == [("switches", ["Sceptile", "Gholdengo"]), ("moves", ["Staraptor", "Pelipper"]),
                ("moves", ["Staraptor", "Farigiraf"])], got  # Trick Room: Farigiraf moved first, so it's slower
-print("live tutor tracker self-check OK")
+print("tracker self-check OK")

@@ -8,7 +8,7 @@
  *   files  single files: the recording / viewer screens, the recordings API and what they import
  */
 export const SHARED = {
-  // Since 2026-11-13 the recording tools (Match Recorder, Live Tutor, Match Viewer: sim/tutor, the
+  // Since 2026-11-13 the recording tools (Match Recorder and Match Viewer: sim/tutor, the
   // recordings API, the pages, MatchScreen, turnLog, streamer) live only here: Sablemetrics no longer has
   // them, so they're Professor's Eye's own and not listed. What's shared is Sablemetrics' common code.
   dirs: ['shared/src'],

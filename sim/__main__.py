@@ -1,7 +1,7 @@
 """Professor's Eye's screen reader command line: `python -m sim tutor <action>`.
 
 The same `tutor` command as Sablemetrics' sidecar (server/src/routes/tutor.ts runs it the same way), with
-only what recording needs: no BillBot, so `live` (the Live Tutor's advice) isn't here, and `log --team`
+only what recording needs: no BillBot, and `log --team`
 (BillBot's review) is done by Sablemetrics when Professor's Eye finds it (server/src/sablemetrics.ts).
 
   devices          the capture devices ffmpeg sees
@@ -53,9 +53,6 @@ def cmd_tutor(args: argparse.Namespace) -> int:
     elif args.action == "watch":
         from .tutor.live import watch
         watch(args.path, port=args.port, device=args.device)
-    else:  # live
-        print("The Live Tutor (BillBot's advice) is part of Sablemetrics, not Professor's Eye.")
-        return 2
     return 0
 
 
@@ -63,14 +60,13 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="sim", description="Professor's Eye's screen reader")
     sub = p.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("tutor", help="read the Switch screen: devices, read a frame, turn log, match detector")
-    sp.add_argument("action", choices=["devices", "read", "log", "watch", "signatures", "live"])
+    sp.add_argument("action", choices=["devices", "read", "log", "watch", "signatures"])
     sp.add_argument("path", nargs="?", default=None)
     sp.add_argument("--more", nargs="*", default=None, help="signatures: more recordings to learn from")
     sp.add_argument("--team", type=int, default=None, help="log: your team in Sablemetrics (BillBot's review, done by Sablemetrics)")
     sp.add_argument("--format", type=int, default=None)
     sp.add_argument("--port", type=int, default=8795, help="watch: the detector's port on 127.0.0.1")
     sp.add_argument("--device", default="Hagibis")
-    sp.add_argument("--practice-only", action="store_true")
     sp.set_defaults(fn=cmd_tutor)
     args = p.parse_args(argv)
     return args.fn(args)

@@ -1,14 +1,8 @@
-"""Live Tutor overlay (practice and casual play only, never ranked or official play): reads a stream
-of frames (the capture card, a recording, or a synthetic .jsonl of text lines), tracks the battle,
-and serves an always-updating page on 127.0.0.1 to keep in a window next to OBS.
+"""Reading a stream of frames (the capture card, a recording, a folder of the page's frames, or a synthetic
+.jsonl of text lines) for the turn log, and the Match Recorder's detector (``watch``): tracks the match and serves
+its state on 127.0.0.1. Records and reads only: nothing here gives advice (the Live Tutor was removed 2026-12).
 
-Runs only with an explicit "practice / casual only" opt-in (``require_opt_in``); the page says so
-on every screen.
-
-ponytail: a browser page polling /state twice a second (the sim venv's Python has no Tk, and a page
-needs no extra dependency). With ``team_id`` (your team in Sablemetrics), BillBot's own pick for your
-actives is shown too (advice.BillBotAdvisor), recomputed when the position changes. Frames are sampled at ``FPS`` and OCR'd one at a time; a slow OCR just
-skips frames.
+ponytail: frames are sampled at ``FPS`` and OCR'd one at a time; a slow OCR just skips frames.
 """
 from __future__ import annotations
 
@@ -27,17 +21,6 @@ from .ocr import read
 from .tracker import Tracker
 
 FPS = 2
-OPT_IN_TEXT = ("The Live Tutor's advice is for practice and casual play only, never for ranked or official "
-               "play. Re-run with --practice-only to confirm.")
-
-
-def _key(name: str) -> str:
-    return "".join(c for c in name.lower() if c.isalnum())
-
-
-def require_opt_in(practice_only: bool) -> None:
-    if not practice_only:
-        raise SystemExit(OPT_IN_TEXT)
 
 
 def frames_from(source: Optional[str], device: str = capture.DEFAULT_DEVICE) -> Iterator[Dict]:
@@ -101,9 +84,13 @@ def _read(image: Path, t: Optional[float]) -> Dict:
     """classify() one frame image, with its time; at team preview also their six from the icons."""
     from .box import frame_rgb, is_box, read_box
     from .preview import foe_options_cached, your_team_cached
+    from .share import TOP_WHITE, is_share, is_stats, read_share
     texts = read(image)
     if is_box(texts):  # the Box screen: a team to import (box.py), not a battle
         return {"kind": "box", "box": read_box(texts, frame_rgb(image)), "t": t}
+    if is_share(texts):  # a team summary (Battle Teams, Share Your Battle Teams): a team to import (share.py)
+        top = [] if is_stats(texts) else read(image, white=TOP_WHITE)  # the first moves, on the cards' pale band
+        return {"kind": "share", "share": read_share(texts, frame_rgb(image), top), "t": t}
     f = {**classify(texts), "t": t}
     if f["kind"] == "team_preview":
         options = foe_options_cached(image, t)
@@ -132,50 +119,10 @@ def _frames_in(folder: Path, idle: float = 0.05) -> Iterator[Dict]:
             files[-1].unlink(missing_ok=True)
 
 
-PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Live Tutor</title>
-<style>
-:root{--bg:#fff;--fg:#1b1b1f;--muted:#6b6b76;--line:#e3e3ea;--warn:#8a5a00;--warnbg:#fff4d6}
-@media (prefers-color-scheme:dark){:root{--bg:#141418;--fg:#ececf1;--muted:#9a9aa6;--line:#2c2c34;--warn:#ffd27a;--warnbg:#3a2e10}}
-body{margin:0;padding:12px 16px;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,system-ui,sans-serif}
-.banner{background:var(--warnbg);color:var(--warn);padding:6px 10px;border-radius:6px;font-weight:600;margin-bottom:10px}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:14px 0 4px}
-.card{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:6px 0}
-.muted{color:var(--muted)} ol{margin:4px 0;padding-left:20px} pre{white-space:pre-wrap;margin:0;font:12px ui-monospace,monospace}
-</style>
-<div class=banner>Practice / casual only: never use this in ranked or official play.</div>
-<div id=app class=muted>Waiting for the game…</div>
-<script>
-const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const pct=x=>Math.round(x*100)+'%';
-async function tick(){
-  try{
-    const s=await (await fetch('/state')).json(), a=s.advice||{}, f=s.state.field;
-    const field=[f.weather,f.terrain&&f.terrain+' terrain',f.trick_room&&'Trick Room ('+f.trick_room+')',
-      f.tailwind.you&&'your Tailwind',f.tailwind.foe&&'their Tailwind'].filter(Boolean).join(' · ')||'none';
-    let h=`<div>Turn ${s.state.turn}${s.state.result?' · '+esc(s.state.result):''} · Field: ${esc(field)}</div>`;
-    if(s.state.prompt) h+=`<div class=card>What will <b>${esc(s.state.prompt.actor)}</b> do? <span class=muted>${s.state.prompt.options.map(esc).join(' · ')}</span></div>`;
-    if(s.billbot) h+='<h2>BillBot would</h2>'+s.billbot.slots.map(x=>`<div class=card><b>${esc(x.pokemon)}</b>: ${esc(x.chosen)}
-      <div class=muted>Its policy's ranking: ${x.options.map(o=>esc(o.move)+' '+pct(o.p)).join(' · ')}</div></div>`).join('');
-    h+='<h2>Their Pokémon</h2>'+((a.foes||[]).map(m=>`<div class=card><b>${esc(m.name)}</b>${m.hp!=null?' · '+esc(m.hp)+'%':''}
-      <div>Shown: ${m.shown.map(esc).join(', ')||'<span class=muted>nothing yet</span>'}</div>
-      ${m.likely?`<div class=muted>Usually: ${m.likely.move.map(x=>esc(x.name)+' '+pct(x.share)).join(', ')}<br>
-      Item: ${m.likely.item.map(x=>esc(x.name)+' '+pct(x.share)).join(', ')} · Ability: ${m.likely.ability.map(x=>esc(x.name)+' '+pct(x.share)).join(', ')}</div>`:''}</div>`).join('')||'<div class=muted>none seen</div>');
-    h+='<h2>Speed order (base Speed)</h2><ol>'+(a.speed_order||[]).map(x=>`<li>${x.side==='foe'?'Their ':'Your '}${esc(x.name)} <span class=muted>${x.base}</span></li>`).join('')+'</ol>';
-    (a.notes||[]).forEach(n=>h+=`<div class=muted>${esc(n)}</div>`);
-    h+='<h2>Turn log</h2><pre>'+esc(s.log)+'</pre>';
-    document.getElementById('app').innerHTML=h;
-  }catch(e){}
-  setTimeout(tick,500);
-}
-tick();
-</script>"""
-
-
 def serve(get_state: Callable[[], Dict], port: int, set_preview: Optional[Callable[[list], None]] = None,
-          page: str = PAGE) -> ThreadingHTTPServer:
-    """The overlay page on 127.0.0.1:port (in a background thread); POST /preview {"foe": [six names]}
-    sets their team preview by hand."""
+          page: str = "") -> ThreadingHTTPServer:
+    """GET /state (and ``page`` at any other path) on 127.0.0.1:port, in a background thread; POST /preview
+    {"foe": [six names]} sets their team preview by hand."""
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             try:
@@ -212,9 +159,11 @@ def watch(source: Optional[str], *, port: int, device: str = capture.DEFAULT_DEV
     preview, or the first battle text) and ends (the result), with each turn's time for the
     recording's turn markers. No meta data, no BillBot, no advice; GET /state on 127.0.0.1:port."""
     from .box import BoxTeam, Resolver, _similar
+    from .share import ShareTeam
     tracker = Tracker()
     lock = threading.Lock()
-    # The Box screen: the team being read as the player scrolls (box.py), re-read on every edit.
+    # The Box screen: the team being read as the player scrolls (box.py), re-read on every edit. A team summary
+    # (share.py) is imported the same way: whichever was read last is the "box" the page shows and saves.
     box: Dict[str, object] = {"team": None, "snap": None}
     resolver = Resolver()
 
@@ -229,11 +178,23 @@ def watch(source: Optional[str], *, port: int, device: str = capture.DEFAULT_DEV
     print(f"Match Recorder detector on http://127.0.0.1:{port}/state", flush=True)
     try:
         for frame in frames_from(source, device):
+            if frame.get("kind") == "share":
+                read = frame["share"]
+                team = box["team"]
+                if not isinstance(team, ShareTeam) or not team.same(read):
+                    team = box["team"] = ShareTeam()
+                before = team.version
+                team.feed(read)
+                if team.version != before:
+                    snap = team.snapshot()
+                    with lock:
+                        box["snap"] = snap
+                continue
             if frame.get("kind") == "box":
                 read = frame["box"]
                 team = box["team"]
                 # Another team opened: start it afresh.
-                if team is None or (read.get("team") and team.team and _similar(read["team"], team.team) < 0.7):
+                if not isinstance(team, BoxTeam) or (read.get("team") and team.team and _similar(read["team"], team.team) < 0.7):
                     team = box["team"] = BoxTeam()
                 before = team.version
                 team.feed(read)
@@ -248,57 +209,4 @@ def watch(source: Optional[str], *, port: int, device: str = capture.DEFAULT_DEV
         pass
     finally:
         server.shutdown()
-    return tracker
-
-
-def run(source: Optional[str], *, practice_only: bool, format_id: Optional[int], port: int,
-        device: str = capture.DEFAULT_DEVICE, delay: float = 0.0, team_id: Optional[int] = None) -> Tracker:
-    """Track the stream and serve the overlay until the stream ends (or Ctrl+C)."""
-    require_opt_in(practice_only)
-    from .. import db
-    from .advice import BillBotAdvisor, advise
-    from .tracker import turn_log
-    tracker = Tracker()
-    conn = db.connect()
-    fid = format_id or int(conn.execute("SELECT max(id) FROM formats").fetchone()[0])
-    advisor = BillBotAdvisor(db.load_team_any(conn, team_id), fid) if team_id else None
-    lock = threading.Lock()
-    cache: Dict[str, object] = {}
-
-    def state() -> Dict:
-        with lock:
-            snap = json.loads(json.dumps(tracker.snapshot(), default=list))
-            key = json.dumps([snap["sides"], snap["field"], snap["turn"], snap["preview"]])
-            # sqlite connections stay on their thread: a fresh read-only one per request
-            c = db.connect()
-            try:
-                if cache.get("key") != key:  # BillBot thinks once per new position (~70 ms)
-                    cache.update(key=key, billbot=advisor.advise(c, snap) if advisor else None)
-                return {"state": snap, "advice": advise(c, fid, snap), "billbot": cache["billbot"],
-                        "log": turn_log(snap["log"])}
-            finally:
-                c.close()
-
-    names = {_key(r["name"]): r["name"] for r in conn.execute("SELECT DISTINCT name FROM pokemon")}
-
-    def set_preview(foe: list) -> None:
-        with lock:
-            tracker.set_preview([names.get(_key(n), n) for n in foe])
-
-    server = serve(state, port, set_preview)
-    print(f"Live Tutor (practice / casual only): open http://127.0.0.1:{port}/ next to the game")
-    try:
-        for frame in frames_from(source, device):
-            if frame["kind"] == "team_preview":  # your six: the names on the left (theirs: preview.py's icons)
-                f = frame["fields"]
-                f["you"] = [names[_key(x)] for x in f.get("left", []) if _key(x) in names]
-            with lock:
-                tracker.feed(frame)
-            if delay:
-                time.sleep(delay)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.shutdown()
-        conn.close()
     return tracker

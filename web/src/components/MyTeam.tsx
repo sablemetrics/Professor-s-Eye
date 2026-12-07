@@ -1,108 +1,59 @@
-import { useState } from 'react';
-import { ApiError, invalidateApi, sendJson, useApi } from '../lib/api';
-import { dateTime } from '../lib/fmt';
-import { Card } from './ui';
-import { SUBTLE } from './MatchScreen';
+import { parsePaste, type PasteSet, type StatTable } from '@sablemetrics/shared';
 
-/** One of your imported teams (server opponent.ts). */
+/** One of your saved teams (server opponent.ts: every team in the shared Teams/ folder, as a paste). */
 export interface MyTeam {
   id: number;
   name: string;
   paste: string;
   species: string[];
   savedAt: string;
+  /** When it was first saved. */
+  createdAt?: string;
 }
 
+const STATS: [keyof StatTable, string][] = [['hp', 'HP'], ['atk', 'Atk'], ['def', 'Def'], ['spa', 'SpA'], ['spd', 'SpD'], ['spe', 'Spe']];
+
+/** A team's Pokémon as the paste has them (exported for tests). */
+export const teamSets = (t: Pick<MyTeam, 'paste'>): PasteSet[] => parsePaste(t.paste, { championsOnly: true });
+
 /**
- * Your teams (Match Viewer): the teams you play, imported as pastes and kept by Professor's Eye. View Opponent's Team
- * picks the one that matches each recording (or the one you choose) and measures their Speed and damage against it.
+ * A whole team (Teams): each Pokémon with its item, ability, nature, stat points and moves. What the game hasn't
+ * shown yet (a team summary has no natures or stat points) is marked as not read.
  */
-export function MyTeamsCard() {
-  const teams = useApi<MyTeam[]>('/api/my-teams');
-  const [editing, setEditing] = useState<MyTeam | 'new' | null>(null);
-  const [name, setName] = useState('');
-  const [text, setText] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const changed = () => invalidateApi('/api/my-teams'); // every reader (this card, each opponent's team) reads them again
-  const open = (t: MyTeam | 'new') => {
-    setEditing(t);
-    setName(t === 'new' ? '' : t.name);
-    setText(t === 'new' ? '' : t.paste);
-    setError(null);
-  };
-  const save = async () => {
-    setError(null);
-    try {
-      if (editing === 'new') await sendJson('POST', '/api/my-teams', { name, paste: text });
-      else if (editing) await sendJson('PUT', `/api/my-teams/${editing.id}`, { name, paste: text });
-      setEditing(null);
-      changed();
-    } catch (e) {
-      setError(e instanceof ApiError || e instanceof Error ? e.message : String(e));
-    }
-  };
-  const remove = async (t: MyTeam) => {
-    if (!window.confirm(`Remove “${t.name}”?`)) return;
-    await sendJson('DELETE', `/api/my-teams/${t.id}`);
-    changed();
-  };
-  const list = teams.data ?? [];
+export function TeamDetails({ team }: { team: MyTeam }) {
+  const sets = teamSets(team);
+  if (!sets.length) return <p className="text-sm text-ink-3">No Pokémon read for this team yet.</p>;
+  const unread = <span className="text-ink-3">not read</span>;
   return (
-    <Card
-      title="Your teams"
-      subtitle="The teams you play, as pastes (Sablemetrics Team Builder › Export). View Opponent's Team picks the one that matches each recording and measures their Speed and damage against it."
-      action={
-        !editing && (
-          <button type="button" className={SUBTLE} onClick={() => open('new')}>
-            Import User Team
-          </button>
-        )
-      }
-    >
-      {editing ? (
-        <div className="space-y-2">
-          <input className="input w-full max-w-sm" value={name} onChange={(e) => setName(e.target.value)} placeholder="Team name" aria-label="Team name" />
-          <textarea
-            className="input h-48 w-full font-mono text-xs"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder={'Incineroar @ Sitrus Berry\nAbility: Intimidate\nCareful Nature\nSPs: 32 HP / 2 Atk / 10 Def / 22 SpD\n- Fake Out\n…'}
-            aria-label="The team as a paste"
-          />
-          <div className="flex gap-2">
-            <button type="button" className="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-ink disabled:opacity-50" disabled={!text.trim()} onClick={() => void save()}>
-              Save team
-            </button>
-            <button type="button" className={SUBTLE} onClick={() => setEditing(null)}>
-              Cancel
-            </button>
-          </div>
-          <p className="text-xs text-ink-3">Include natures and stat points: the calcs need your exact stats.</p>
-          {error && (
-            <p role="alert" className="text-sm text-red">
-              {error}
+    <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {sets.map((s, i) => {
+        const sp = STATS.some(([k]) => s.sp[k] > 0);
+        return (
+          <li key={i} className="rounded-lg border border-line bg-surface-2 p-3 text-sm">
+            <p className="font-semibold">
+              {s.species}
+              {s.nickname && <span className="font-normal text-ink-3"> “{s.nickname}”</span>}
             </p>
-          )}
-        </div>
-      ) : list.length ? (
-        <ul className="space-y-1 text-sm">
-          {list.map((t) => (
-            <li key={t.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="font-medium">{t.name}</span>
-              <span className="text-ink-2">{t.species.join(' · ')}</span>
-              <span className="text-xs text-ink-3">{dateTime(t.savedAt)}</span>
-              <button type="button" className="text-xs text-ink-3 hover:text-ink" onClick={() => open(t)}>
-                Edit
-              </button>
-              <button type="button" className="text-xs text-ink-3 hover:text-ink" onClick={() => void remove(t)}>
-                Remove
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-sm text-ink-3">No team imported yet.</p>
-      )}
-    </Card>
+            <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-ink-2">
+              <dt className="text-ink-3">Item</dt>
+              <dd>{s.item ?? unread}</dd>
+              <dt className="text-ink-3">Ability</dt>
+              <dd>{s.ability ?? unread}</dd>
+              <dt className="text-ink-3">Nature</dt>
+              <dd>{s.nature ?? unread}</dd>
+              <dt className="text-ink-3">Stat points</dt>
+              <dd>{sp ? STATS.filter(([k]) => s.sp[k] > 0).map(([k, l]) => `${s.sp[k]} ${l}`).join(' / ') : unread}</dd>
+            </dl>
+            <ul className="mt-2 grid grid-cols-2 gap-1">
+              {[0, 1, 2, 3].map((m) => (
+                <li key={m} className="truncate rounded bg-surface px-2 py-0.5 text-xs">
+                  {s.moves[m] || <span className="text-ink-3">—</span>}
+                </li>
+              ))}
+            </ul>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

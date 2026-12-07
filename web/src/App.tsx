@@ -12,9 +12,9 @@ import { FormatProvider } from "./lib/format";
 import { section, useRoute } from "./lib/router";
 import { MatchRecorderPage } from "./pages/MatchRecorderPage";
 import { MatchViewerPage } from "./pages/MatchViewerPage";
-import { TutorPage } from "./pages/TutorPage";
 import { ResultsLogPage } from "./pages/ResultsLogPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { TeamsPage } from "./pages/TeamsPage";
 import { OverlayPage } from "./pages/OverlayPage";
 
 /** GET /api/profeye (server/src/app.ts ProfEyeStatus). */
@@ -23,17 +23,20 @@ export interface ProfEyeStatus {
   os: string;
   reader: boolean;
   ocr: "vision" | "tesseract";
+  /** A companion app's review of your moves, when one is on this computer (never named on the page). */
   billbot: { found: boolean; review: boolean };
   database: boolean;
+  /** The published database's game data is pulled (Professor's Eye downloads it at start). */
+  gameData: boolean;
   dataDir: string;
 }
 
-/** The page for a route: Match Recorder by default, Live Tutor and Match Viewer (exported for tests). */
+/** The page for a route: Match Recorder by default (exported for tests). */
 export function pageFor(route: string) {
   if (route.startsWith("/tools/viewer")) return <MatchViewerPage />;
-  if (route.startsWith("/tools/tutor")) return <TutorPage />;
   if (route.startsWith("/tools/results")) return <ResultsLogPage />;
   if (route.startsWith("/tools/review")) return <ReviewPage />;
+  if (route.startsWith("/tools/teams")) return <TeamsPage />;
   return <MatchRecorderPage />;
 }
 
@@ -45,13 +48,10 @@ export function statusText(s: ProfEyeStatus): string[] {
       "Auto recording and turn logs need the screen reader: it is being set up (Python 3 and numpy).",
     );
   else if (s.ocr === "tesseract") out.push("Screen reading: Tesseract OCR.");
-  if (!s.database)
+  if (!s.gameData && !s.database)
     out.push(
-      "No Sablemetrics database yet: open Sablemetrics once (it downloads it into your Sablemetrics folder) for Pokémon names, formats and the latest game data.",
+      "No Pokémon data downloaded yet: Professor's Eye gets it from the published Sablemetrics database when it starts (it needs the internet once). Until then it uses the copy it came with.",
     );
-  if (s.billbot.review)
-    out.push("BillBot: found (Live Tutor and its review of your matches).");
-  else out.push("Live Tutor and match reviews need BillBot on this computer.");
   return out;
 }
 

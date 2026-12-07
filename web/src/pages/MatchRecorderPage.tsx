@@ -8,8 +8,8 @@ import { useT } from '../lib/i18n';
 /**
  * Tools › Match Recorder: the Switch screen to play from, recording your matches (by hand, or
  * automatically from team preview / the first turn to a few seconds after the result) with each
- * turn's time for the replay's turn markers. Records only: no tutor, no BillBot, no advice while
- * you play. Watching, importing, reviewing and managing recordings is in Match Viewer.
+ * turn's time for the replay's turn markers. Records only: no advice while you play. Watching,
+ * importing, reviewing and managing recordings is in Match Viewer.
  */
 export function MatchRecorderPage() {
   const t = useT();
@@ -23,13 +23,12 @@ export function MatchRecorderPage() {
         <p className="mt-1 max-w-prose text-sm text-ink-3">
           Play from the Switch screen and record your matches, by hand or automatically: <b>Auto-record matches</b> starts
           a recording when a match starts and stops it after the result, with markers for every turn so you can jump
-          between them when you watch it back. It only records: no tutor, BillBot or advice while you play.
+          between them when you watch it back. It only records: no advice while you play.
         </p>
       </div>
       <SwitchScreen
         on={screenOn}
         onChange={setScreenOn}
-        sending={false}
         watching={!!status.data?.watch}
         onWatch={(on) => setWatching(on, status.refresh)}
         recording={status.data?.recording ?? null}
@@ -46,7 +45,7 @@ export function MatchRecorderPage() {
         their HP, all read from the screen: nothing the screen doesn’t show, and no advice.
       </p>
       <p className="text-sm text-ink-3">
-        Your recordings (watch them back, the turn log, BillBot’s review) are in{' '}
+        Your recordings (watch them back, the turn log, notes) are in{' '}
         <a className="text-accent hover:underline" href={href('/tools/viewer')}>
           Match Viewer
         </a>

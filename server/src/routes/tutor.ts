@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { TeamRef } from '@sablemetrics/shared';
 import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, recordingQuality } from '@sablemetrics/shared';
-import type { TutorBoxTeam, TutorLive, TutorLiveRequest, TutorRecording, TutorReviewJob, TutorStatus, TutorUpload, TutorWatch } from '@sablemetrics/shared';
+import type { TutorBoxTeam, TutorRecording, TutorReviewJob, TutorStatus, TutorUpload, TutorWatch } from '@sablemetrics/shared';
 import { DATA_DIR, REPLAYS_DIR, REPO_ROOT } from '../paths';
 
 /**
@@ -43,16 +43,12 @@ export function writeTeamArg(v: unknown, name: string, invalid: (message: string
 }
 
 /**
- * Switch Live Tutor (Learn › Live Tutor): practice and casual play only, never ranked or official play.
+ * The Match Recorder and Match Viewer's recordings: recording the Switch screen, reading it for the turn log, and
+ * managing the recordings. Nothing here gives advice during a match (the Live Tutor was removed 2026-12).
  *
- * GET  /api/tutor                      TutorStatus (live tutor running? review job, your recordings)
- * POST /api/tutor/live                 { on, practiceOnly, team?, format?, source? } start / stop
- *                                      `sim tutor live`; refused without practiceOnly: true
- * GET  /api/tutor/state                the live tutor's tracked battle + advice (relayed from its
- *                                      page on 127.0.0.1, so the app shows it on any device)
+ * GET  /api/tutor                      TutorStatus (review job, recording, detector, your recordings; `live` is always null)
  * POST /api/tutor/review               { file, team?, format? } `sim tutor log` on a recording
- * GET  /api/tutor/recordings/:file/log the saved turn log (+ BillBot's review)
- * POST /api/tutor/preview             { foe: [up to six names] } their team preview, entered by hand
+ * GET  /api/tutor/recordings/:file/log the saved turn log (+ BillBot's review, when a team was given: hidden in Professor's Eye)
  * POST /api/tutor/recording            { on, type?, name?, auto?, file? } start / stop a recording made
  *                                      from the page's Switch screen, or a video file being imported
  *                                      (name); the page uploads it in chunks (POST …/recording/chunk?file=,
@@ -65,7 +61,7 @@ export function writeTeamArg(v: unknown, name: string, invalid: (message: string
  * GET  /api/tutor/watch/state          what the detector sees (phase, turn, done), and the team on Pokémon
  *                                      Champions' Box screen as it's read (box): each change is saved as a
  *                                      Showdown paste in <save folder>/teams/<team name>.txt, and handed to
- *                                      `onBoxTeam` (unused by Sablemetrics now: the browser saves Box teams to its own Team Builder)
+ *                                      `onBoxTeam` (Professor's Eye: saved by name in the shared Teams/ folder, app.ts)
  *   A Switch-screen recording, once stopped, is renamed "<date time> vs <opponent>" when the detector
  *   read their trainer name, and compressed (HEVC through the Mac's encoder, seekable) at the chosen quality.
  * PUT  /api/tutor/quality              { quality } 0 Best quality … 4 Most compressed (RECORDING_QUALITIES;
@@ -77,19 +73,15 @@ export function writeTeamArg(v: unknown, name: string, invalid: (message: string
  * PUT  /api/tutor/recordings/:file/favorite  { favorite } star / unstar a recording
  * DELETE /api/tutor/recordings/:file   delete a recording and its turn log (not while in use)
  * GET  /api/tutor/recordings/:file/video  the recording itself (Range requests, for the page's player)
- * POST /api/tutor/frame                a JPEG / PNG frame from the page's Live Tutor screen (source
- *                                      "screen"): written to the tutor's frames folder, newest read
+ * POST /api/tutor/frame                a JPEG / PNG frame from the page's Switch screen: written to the
+ *                                      detector's frames folder, newest read
  *
- * Like BillBot online, the live tutor is its own long-running process (the Sim page's controls stay
- * free). Recording names are checked against the replays folder, and argv is built from validated
- * values only.
+ * Recording names are checked against the replays folder, and argv is built from validated values only.
  */
 export interface TutorOptions {
   python?: string;
   cwd?: string;
   recordingsDir?: string;
-  /** The live tutor's page port on 127.0.0.1 (default 8790). */
-  port?: number;
   /** The match detector's port on 127.0.0.1 (default 8795). */
   watchPort?: number;
   /** How `sim tutor …` is invoked (tests inject a stub). */
@@ -103,7 +95,7 @@ export interface TutorOptions {
   probe?: (file: string) => string | null;
   open?: (dir: string) => { cmd: string; args: string[] };
   chooseFolder?: () => Promise<string | null>;
-  /** A team read from the Box screen changed: save it (Sablemetrics: its Team Builder team); returns that team's name. */
+  /** A team read from the Box screen or a team summary changed: save it (the shared Teams/ folder); returns its name. */
   onBoxTeam?: (box: TutorBoxTeam) => string | null;
 }
 
@@ -209,14 +201,10 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       }));
   const compressing = new Set<string>();
   let compressQueue = Promise.resolve();
-  const port = opts.port ?? 8790;
   const watchPort = opts.watchPort ?? 8795;
   const command = opts.command ?? ((args: string[]) => ({ cmd: python, args: ['-m', 'sim', 'tutor', ...args] }));
 
-  let live: TutorLive | null = null;
-  let liveChild: ReturnType<typeof spawn> | null = null;
   let review: TutorReviewJob | null = null;
-  let framesDir: string | null = null; // source "screen": where the page's frames go
   let frameNo = 0;
   let watch: TutorWatch | null = null; // the Auto Match Recorder's detector
   let watchChild: ReturnType<typeof spawn> | null = null;
@@ -334,7 +322,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
 
   app.get('/api/tutor', async (): Promise<TutorStatus> => ({
     python: fs.existsSync(python),
-    live,
+    live: null,
     review,
     recordings: recordings(),
     recording: recordingNow(),
@@ -410,34 +398,6 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     const full = setDir(picked);
     return full ? reply.send({ dir: full }) : reply.code(400).send({ error: 'dir', message: 'Can’t save recordings in that folder.' });
   });
-
-  app.post<{ Body: { foe: string[] } }>(
-    '/api/tutor/preview',
-    {
-      schema: {
-        body: {
-          type: 'object',
-          required: ['foe'],
-          additionalProperties: false,
-          properties: { foe: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 40 } } },
-        },
-      },
-    },
-    async (req, reply) => {
-      if (!live) return reply.code(409).send({ error: 'idle', message: 'The Live Tutor isn’t running.' });
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/preview`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ foe: req.body.foe }),
-          signal: AbortSignal.timeout(2000),
-        });
-        return reply.code(res.ok ? 204 : 502).send();
-      } catch {
-        return reply.code(503).send({ error: 'starting', message: 'Waiting for the Live Tutor…' });
-      }
-    },
-  );
 
   /** A safe new file name in the replays folder for an imported video ("My game.mov"). */
   const importName = (name: string) => {
@@ -639,84 +599,12 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
   });
 
   const id = { type: 'integer', minimum: 1, maximum: 2_147_483_647 };
-  app.post<{ Body: TutorLiveRequest }>(
-    '/api/tutor/live',
-    {
-      schema: {
-        body: {
-          type: 'object',
-          required: ['on'],
-          additionalProperties: false,
-          properties: {
-            on: { type: 'boolean' },
-            practiceOnly: { type: 'boolean' },
-            team: { anyOf: [id, { type: 'object' }] },
-            format: id,
-            source: {
-              type: 'object',
-              required: ['kind'],
-              additionalProperties: false,
-              properties: { kind: { enum: ['screen', 'card', 'recording'] }, file: { type: 'string', maxLength: 255 } },
-            },
-          },
-        },
-      },
-    },
-    async (req, reply) => {
-      const b = req.body;
-      if (!b.on) {
-        liveChild?.kill('SIGTERM');
-        return reply.code(202).send({ live: null });
-      }
-      if (b.practiceOnly !== true)
-        return reply.code(400).send({
-          error: 'opt_in',
-          message: 'The Live Tutor is for practice and casual play only, never for ranked or official play: confirm to start.',
-        });
-      if (live) return reply.code(409).send({ error: 'running', message: 'The Live Tutor is already running.' });
-      const source = b.source ?? { kind: 'card' as const };
-      const file = source.kind === 'recording' ? recording(source.file) : null;
-      if (source.kind === 'recording' && !file)
-        return reply.code(400).send({ error: 'recording', message: 'No such recording in the replays folder.' });
-      const frames = source.kind === 'screen' ? fs.mkdtempSync(path.join(os.tmpdir(), 'sablemetrics-tutor-frames-')) : null;
-      const input = file ? [path.join(dir, file)] : frames ? [frames] : [];
-      const args = ['live', ...input, '--practice-only', '--port', String(port), ...teamFormat(b)];
-      const state: TutorLive = {
-        startedAt: new Date().toISOString(),
-        team: typeof b.team === 'number' ? b.team : b.team ? 0 : null, // 0: a Team Builder team sent from the browser
-        format: b.format ?? null,
-        source: file ? { kind: 'recording', file } : { kind: source.kind === 'screen' ? 'screen' : 'card' },
-        output: '',
-      };
-      framesDir = frames;
-      live = state;
-      const child = run(
-        args,
-        (s) => (state.output = (state.output + s).slice(-MAX_OUTPUT)),
-        () => {
-          if (liveChild === child) {
-            live = null;
-            liveChild = null;
-            if (framesDir) fs.rmSync(framesDir, { recursive: true, force: true });
-            framesDir = null;
-          }
-        },
-      );
-      liveChild = child;
-      return reply.code(202).send({ live: state });
-    },
-  );
-
   app.post('/api/tutor/frame', async (req, reply) => {
-    const dirs = [framesDir, watchDir].filter((d): d is string => !!d);
-    if (!dirs.length || !Buffer.isBuffer(req.body))
+    if (!watchDir || !Buffer.isBuffer(req.body))
       return reply.code(409).send({ error: 'idle', message: 'Nothing is reading the screen.' });
-    const n = String(++frameNo).padStart(9, '0');
-    for (const d of dirs) {
-      const name = path.join(d, n);
-      fs.writeFileSync(`${name}.part`, req.body);
-      fs.renameSync(`${name}.part`, `${name}.${req.headers['content-type'] === 'image/png' ? 'png' : 'jpg'}`); // complete files only
-    }
+    const name = path.join(watchDir, String(++frameNo).padStart(9, '0'));
+    fs.writeFileSync(`${name}.part`, req.body);
+    fs.renameSync(`${name}.part`, `${name}.${req.headers['content-type'] === 'image/png' ? 'png' : 'jpg'}`); // complete files only
     return reply.code(204).send();
   });
 
@@ -743,16 +631,6 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       .header('Content-Range', `bytes ${start}-${end}/${size}`)
       .header('Content-Length', end - start + 1)
       .send(fs.createReadStream(full, { start, end }));
-  });
-
-  app.get('/api/tutor/state', async (_req, reply) => {
-    if (!live) return reply.code(409).send({ error: 'idle', message: 'The Live Tutor isn’t running.' });
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/state`, { signal: AbortSignal.timeout(2000) });
-      return reply.send(await res.json());
-    } catch {
-      return reply.code(503).send({ error: 'starting', message: 'Waiting for the Live Tutor…' });
-    }
   });
 
   app.post<{ Body: { file: string; team?: TeamRef; format?: number } }>(
@@ -814,11 +692,10 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     const file = recording(req.params.file);
     if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
     const inUse =
-      (live?.source.kind === 'recording' && live.source.file === file) ||
       (review?.file === file && !review.finishedAt) ||
       uploads.has(file) ||
       compressing.has(file);
-    if (inUse) return reply.code(409).send({ error: 'in_use', message: 'The Live Tutor is using this recording: stop it first.' });
+    if (inUse) return reply.code(409).send({ error: 'in_use', message: 'This recording is in use (recording, importing, compressing or being read): wait for it to finish.' });
     fs.rmSync(path.join(dir, file), { force: true });
     fs.rmSync(logPath(file), { force: true });
     const fav = favorites();

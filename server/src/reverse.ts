@@ -16,6 +16,7 @@ import {
 import { calculateDamage, type CalcMon, type Terrain, type Weather } from '@sablemetrics/shared/damage';
 import { REPO_ROOT } from './paths';
 import { dataVersion, dexFromDb, sharedDb, sharedDbPath } from './sharedDb';
+import { publishedDex } from './gameData';
 
 /**
  * View Opponent's Team, worked out in Professor's Eye on its own: a recording's turn log → their team as the match
@@ -64,11 +65,14 @@ const DAMAGE_ITEMS = [
 
 let dexCache: { key: string; dex: Dex } | null = null;
 /**
- * The game data: from the shared database, read directly (sharedDb.ts dexFromDb: current after every database
- * update, Sablemetrics running or not), else the snapshot bundled with the app (sim/dex.json, written by
- * scripts/export_names.py); an empty one when there's neither. Rebuilt only when the database changes.
+ * The game data: the published database's files when they're pulled (gameData.ts publishedDex), else the shared
+ * database, read directly (sharedDb.ts dexFromDb: current after every database update, Sablemetrics running or not),
+ * else the snapshot bundled with the app (sim/dex.json, written by scripts/export_names.py); an empty one when there's
+ * none. Rebuilt only when the data changes.
  */
 export function loadDex(file = path.join(REPO_ROOT, 'sim', 'dex.json')): Dex {
+  const published = publishedDex();
+  if (published?.pokemon.length) return published;
   const db = sharedDb();
   if (db) {
     const key = `db:${sharedDbPath()}:${dataVersion(db)}`;

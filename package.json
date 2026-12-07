@@ -19,7 +19,7 @@
     "dev": "npm run dev -w web",
     "sync": "node scripts/sync-sablemetrics.mjs",
     "test": "vitest run",
-    "test:py": "sim/.venv/bin/python -m sim.tutor.test_match && sim/.venv/bin/python -m sim.tutor.test_tutor && sim/.venv/bin/python -m sim.tutor.test_preview",
+    "test:py": "sim/.venv/bin/python -m sim.tutor.test_match && sim/.venv/bin/python -m sim.tutor.test_tutor && sim/.venv/bin/python -m sim.tutor.test_preview && sim/.venv/bin/python -m sim.tutor.test_share",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "mac-app": "zsh scripts/make-mac-app.sh",
     "icons": "python3 scripts/import_icons.py",

@@ -6,9 +6,10 @@ import { DATA_DIR, REPLAYS_DIR, REPO_ROOT, TEAMS_DIR } from './paths';
 import { chooseFolderDefault, compressCommand, currentOs, openCommand, pythonPath } from './platform';
 import { tutorRoutes, type TutorOptions } from './routes/tutor';
 import { webRoutes } from './routes/web';
-import { opponentRoutes } from './opponent';
+import { importTeam, opponentRoutes } from './opponent';
 import { resultsRoutes } from './results';
 import { sharedDb, sharedDbPath, sharedDbRoutes } from './sharedDb';
+import { gameDataDir, gameDataRoutes, gameDataStatus } from './gameData';
 import { teamFolderRoutes } from './routes/teamFolder';
 import { APP_FOLDER, dataRoot } from './dataFolder';
 
@@ -19,10 +20,12 @@ export interface ProfEyeStatus {
   /** The screen reader's Python is set up (needed for auto recording and turn logs). */
   reader: boolean;
   ocr: 'vision' | 'tesseract';
-  /** BillBot on this computer (its Python runs match reviews and the Live Tutor). */
+  /** BillBot on this computer (its Python runs match reviews; hidden from the Professor's Eye user). */
   billbot: { found: boolean; review: boolean };
-  /** The shared database is there (the game data, formats and names Professor's Eye reads directly). */
+  /** The shared database is there (the formats and names in other languages the pages read; Sablemetrics makes it). */
   database: boolean;
+  /** The published database's files are pulled (the game data the reader and View Opponent's Team use: gameData.ts). */
+  gameData: boolean;
   dataDir: string;
 }
 
@@ -38,18 +41,23 @@ export interface ServerOptions {
 
 /**
  * Professor's Eye's local server: the recordings API (routes/tutor.ts) with this OS's steps filled in, BillBot for match
- * reviews and the Live Tutor (sablemetrics.ts), the shared save folder (teams, the shared database read directly:
+ * reviews (sablemetrics.ts, hidden from the user), the shared save folder (teams, the shared database read directly:
  * sharedDb.ts), and the built web app. Works without Sablemetrics running. One process, 127.0.0.1 only.
  */
 /**
- * The names the screen reader checks text against: the shared database's when it's there (always the newest Pokémon,
- * moves, items and abilities; the reader reads the same tables and columns), else the copy the app ships (sim/names.db,
- * `npm run names`). PROFEYE_NAMES_DB, set before the start, wins. Checked before each run, so a database downloaded
- * since the start is used.
+ * The game data the screen reader checks text against: the published database's files when they're pulled
+ * (PROFEYE_GAME_DATA: gameData.ts), else the shared database when Sablemetrics made one (PROFEYE_NAMES_DB: the reader
+ * reads the same tables and columns), else the copy the app ships (sim/names.db, sim/dex.json). Either variable, set
+ * before the start, wins. Checked before each run, so data pulled since the start is used.
  */
 const namesFixed = !!process.env.PROFEYE_NAMES_DB;
+const gameDataFixed = !!process.env.PROFEYE_GAME_DATA;
 export function withSharedNames<T>(command: (args: string[]) => T): (args: string[]) => T {
   return (args) => {
+    if (!gameDataFixed) {
+      if (gameDataStatus().hasData) process.env.PROFEYE_GAME_DATA = gameDataDir();
+      else delete process.env.PROFEYE_GAME_DATA;
+    }
     if (!namesFixed) {
       const db = sharedDbPath();
       if (fs.existsSync(db)) process.env.PROFEYE_NAMES_DB = db;
@@ -70,12 +78,16 @@ export function buildServer(opts: ServerOptions = {}) {
     compress: compressCommand(),
     open: openCommand(),
     chooseFolder: chooseFolderDefault(),
+    // A team read from Pokémon Champions (the Box or a team summary) goes into the shared Teams/ folder under its name,
+    // updating the team of that name: with Professor's Eye's own game data, so it works without Sablemetrics.
+    onBoxTeam: (box) => importTeam(TEAMS_DIR, box.team ?? '', box.paste),
     ...opts.tutor,
   });
   sharedDbRoutes(app); // formats, the Pokémon index and translated names, from the shared database
+  gameDataRoutes(app); // the published database's files, pulled from GitHub
   opponentRoutes(app, TEAMS_DIR);
   // Saved teams and Users from the shared save folder (the Team Builder's Teams/ and Sablemetrics' users.json), so the
-  // match screen and Live Tutor pick from the same teams as every other app.
+  // Teams tab and the match screen read the same teams as every other app.
   teamFolderRoutes(app, { teamsDir: TEAMS_DIR, usersFile: path.join(dataRoot('professorseye'), APP_FOLDER.sablemetrics, 'users.json') });
   // The Results Log reads the turn logs in the recorder's save folder (tutor-settings.json, else ProfessorsEye/Replays).
   resultsRoutes(app, {
@@ -103,6 +115,7 @@ export function buildServer(opts: ServerOptions = {}) {
       ocr,
       billbot: { found: !!b.dir, review: !!sablemetricsPython(b) },
       database: !!sharedDb(),
+      gameData: gameDataStatus().hasData,
       dataDir: DATA_DIR,
     };
   });
