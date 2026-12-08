@@ -1,7 +1,7 @@
 import { calculate, Field, Generations, Move, Pokemon, toID } from '@smogon/calc';
 import type { RawDesc } from '@smogon/calc/dist/desc';
 import { getFlingPower } from '@smogon/calc/dist/items';
-import { calculateChampions } from '@smogon/calc/dist/mechanics/champions';
+import { calculateBasePowerChampions, calculateChampions } from '@smogon/calc/dist/mechanics/champions';
 import type { PokemonType, StatTable } from '../types';
 import type { BattleStat } from './natures';
 import { validateSpread } from './stats';
@@ -364,6 +364,11 @@ export interface CalcMon {
   hpPercent?: number;
   /** An ability that needs a trigger is active (Unburden after its item is used, Slow Start, …). */
   abilityOn?: boolean;
+  /**
+   * Flash Fire's boost is on: its Fire moves ×1.5 Attack / Sp. Atk, whatever its ability now is. The boost belongs to the
+   * Pokémon, not the ability (Champions keeps it through Mega Evolution: Mega Heatran), so it needs no Flash Fire.
+   */
+  flashFire?: boolean;
   /** Allies of its that have fainted (Supreme Overlord: +10% Attack and Sp. Atk each, up to 5). Default 0. */
   alliesFainted?: number;
   /** A teammate's moves (`fieldSetters` only): the weather, terrain and support it brings (teamSupport). */
@@ -1236,7 +1241,23 @@ function additionPower(moveName: string, attacker: Pokemon, defender: Pokemon): 
   }
   return undefined;
 }
-function withAdditions(attacker: Pokemon, defender: Pokemon, move: Move, field?: Field): { attacker: Pokemon; defender: Pokemon; labels: Modifier[] } | null {
+/** The move counts as Fire for Flash Fire's boost: a Fire move, or Weather Ball in the sun (Mega Sol's own sun too). */
+const firesFire = (move: Move, attacker: Pokemon, field?: Field) =>
+  move.hasType('Fire') ||
+  (move.named('Weather Ball') && (!!field?.hasWeather('Sun', 'Harsh Sunshine') || attacker.hasAbility('Mega Sol')));
+/** Doubling the move's base power doubles the power the formula works out (false: power it computes itself, Low Kick). */
+function powerFromBp(attacker: Pokemon, defender: Pokemon, move: Move, field: Field | undefined, twice: Move): boolean {
+  const power = (m: Move) =>
+    calculateBasePowerChampions(gen(), attacker.clone(), defender.clone(), m.clone(), (field ?? new Field()).clone(), false, {} as never, 1);
+  return power(twice) > power(move);
+}
+function withAdditions(
+  attacker: Pokemon,
+  defender: Pokemon,
+  move: Move,
+  field?: Field,
+  flashFire = false,
+): { attacker: Pokemon; defender: Pokemon; move?: Move; labels: Modifier[] } | null {
   const labels: Modifier[] = [];
   const physical = move.category === 'Physical';
   const special = move.category === 'Special';
@@ -1249,14 +1270,31 @@ function withAdditions(attacker: Pokemon, defender: Pokemon, move: Move, field?:
   const ab = attacker.ability;
   if (own && ab === 'Transistor' && move.hasType('Electric') && notInCalc('abilities', ab)) atk.push([5325, ab]);
   if (own && ab === "Dragon's Maw" && move.hasType('Dragon') && notInCalc('abilities', ab)) atk.push([6144, ab]);
-  if (own && ab === 'Toxic Boost' && physical && attacker.hasStatus('psn', 'tox') && notInCalc('abilities', ab)) atk.push([6144, ab]);
+  // Toxic Boost: Champions doubles a poisoned Pokémon's physical moves' base power (Showdown's champions mod; Scarlet /
+  // Violet's was ×1.5). The doubled power goes to the move, chained with its other power modifiers as the game does; a
+  // move whose power the formula works out itself (Low Kick) takes the ×2 on its Attack instead.
+  let twice: Move | undefined;
+  if (ab === 'Toxic Boost' && physical && attacker.hasStatus('psn', 'tox') && notInCalc('abilities', ab)) {
+    const m = move.clone();
+    m.bp = move.bp * 2;
+    m.overrides = { ...(move.overrides ?? {}), basePower: m.bp };
+    if (powerFromBp(attacker, defender, move, field, m)) {
+      twice = m;
+      labels.push({ label: ab, value: 2 });
+    } else atk.push([8192, ab]);
+  }
+  // Flash Fire's boost, on its own (the checkbox): the formula already gives it to a Flash Fire Pokémon whose ability is
+  // switched on, so only the label is added then.
+  const flashFireOn = flashFire && isChampions(gen()) && firesFire(move, attacker, field);
+  if (flashFireOn && attacker.hasAbility('Flash Fire') && attacker.abilityOn) labels.push({ label: 'Flash Fire', value: 1.5 });
+  else if (flashFireOn) atk.push([6144, 'Flash Fire']);
   // An ally's Steely Spirit: the Champions formula has no code for it (Scarlet / Violet's: an attack modifier).
   if (own && field?.attackerSide.isSteelySpirit && move.hasType('Steel') && isChampions(gen())) atk.push([6144, 'Steely Spirit']);
   const def: [number, string][] = [];
   if (!hitsPhysical && defender.item === 'Assault Vest' && notInCalc('items', defender.item)) def.push([6144, defender.item]);
   const moldBreaker = attacker.hasAbility('Mold Breaker', 'Teravolt', 'Turboblaze');
   const stormDrain = defender.ability === 'Storm Drain' && move.hasType('Water') && !moldBreaker && notInCalc('abilities', 'Storm Drain');
-  if (!atk.length && !def.length && !stormDrain) return null;
+  if (!atk.length && !def.length && !stormDrain && !twice && !labels.length) return null;
   const scaled = (mon: Pokemon, stat: 'atk' | 'spa' | 'spd', mods: [number, string][]) => {
     const c = mon.clone();
     let v = c.rawStats[stat];
@@ -1272,7 +1310,7 @@ function withAdditions(attacker: Pokemon, defender: Pokemon, move: Move, field?:
   const d = def.length ? scaled(defender, 'spd', def) : defender.clone();
   // Storm Drain's Water immunity, as the formula already reads Water Absorb's.
   if (stormDrain) (d as { ability: string }).ability = 'Water Absorb';
-  return { attacker: a, defender: d, labels };
+  return { attacker: a, defender: d, move: twice, labels };
 }
 
 function calculateUncached(raw: CalcInput): CalcOutput {
@@ -1310,9 +1348,9 @@ function calculateUncached(raw: CalcInput): CalcOutput {
 
   // Champions' formula, with the effects of the database's additions it doesn't know (withAdditions).
   const run = (a: Pokemon, d: Pokemon) => {
-    const add = withAdditions(a, d, move, field);
+    const add = withAdditions(a, d, move, field, !!input.attacker.flashFire);
     return add
-      ? { r: calculateChampions(gen(), add.attacker, add.defender, move.clone(), field.clone()), labels: add.labels }
+      ? { r: calculateChampions(gen(), add.attacker, add.defender, add.move ?? move.clone(), field.clone()), labels: add.labels }
       : { r: calculate(gen(), a, d, move, field), labels: [] as Modifier[] };
   };
   const { r: result, labels: additionLabels } = run(attacker, defender);

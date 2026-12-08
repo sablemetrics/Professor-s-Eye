@@ -79,3 +79,36 @@ export function commonSpeed(
   if (!spread) return null;
   return calcStat('spe', baseSpeed, spread.sp.spe, detail.natures[0]?.name);
 }
+/**
+ * The Speeds a Pokémon can have at level 50, for a range where its build isn't known: from no Speed points with a
+ * Speed-lowering nature (the slowest legal build, not just "uninvested") to 32 points with a Speed-raising one. `common`
+ * is its most common build's Speed (null: no spread data); `scarf` where that build (or, with no data, the fastest) lands
+ * holding a Choice Scarf: null for a Mega, which holds its Mega Stone.
+ */
+export interface SpeedRange {
+  min: number;
+  max: number;
+  common: number | null;
+  scarf: number | null;
+}
+export function speedRange(baseSpeed: number, common: number | null = null, mega = false): SpeedRange {
+  const max = maxSpeed(baseSpeed);
+  return {
+    min: calcStat('spe', baseSpeed, 0, 'Brave'),
+    max,
+    common,
+    scarf: mega ? null : Math.floor((common ?? max) * 1.5),
+  };
+}
+/** A Mega form, by its reference (a Mega can't hold a Choice Scarf). */
+export const isMegaRef = (p: { slug: string; form?: string | null }): boolean =>
+  /^mega\b/i.test(p.form ?? '') || /-mega(-|$)/.test(p.slug);
+/**
+ * Where your exact Speed stands against a range: 'faster' than every build, 'slower' than every one, or 'contested' when
+ * the range crosses it (a tie counts as contested: a coin flip).
+ */
+export function againstRange(yours: number, r: Pick<SpeedRange, 'min' | 'max'>): 'faster' | 'slower' | 'contested' {
+  if (yours > r.max) return 'faster';
+  if (yours < r.min) return 'slower';
+  return 'contested';
+}
