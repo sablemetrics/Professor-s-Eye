@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, mbPerMinute, recordingQuality } from '@sablemetrics/shared';
-import type { TutorGameLog, TutorRecording, TutorReviewJob, TutorSpeedClue, TutorStatus, TutorUpload, TutorWatchState } from '@sablemetrics/shared';
+import type { TutorGameLog, TutorRecording, TutorReviewJob, TutorSpeedClue, TutorUpload, TutorWatchState } from '@sablemetrics/shared';
 import type { Signatures } from '../lib/streamer';
 import { ApiError, getJson, invalidateApi, sendJson, useApi } from '../lib/api';
 import type { MyTeam } from './MyTeam';
@@ -12,6 +12,7 @@ import { Card, Empty } from './ui';
 import { OpponentTeam } from './OpponentTeam';
 import { TurnNotes } from './TurnNotes';
 import { ClipMaker } from './ClipMaker';
+import { CategoryName, CategoryPicker, EVERY, type CategorizedRecording, type RecorderStatus, type RecordingCategories } from './Categories';
 import { linkTarget } from '../lib/notes';
 import { href, useRoute } from '../lib/router';
 import { load, save } from '../lib/storage';
@@ -106,6 +107,7 @@ export function SwitchScreen({
   recording,
   onRecorded,
   quality = DEFAULT_RECORDING_QUALITY,
+  categories,
 }: {
   on: boolean;
   onChange: (on: boolean) => void;
@@ -117,6 +119,8 @@ export function SwitchScreen({
   onRecorded: () => void;
   /** The Recording quality setting (TutorStatus.quality); the slider under the screen changes it. */
   quality?: number;
+  /** Your recording categories; the menu under the screen picks where new recordings go. */
+  categories?: RecordingCategories;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -544,6 +548,22 @@ export function SwitchScreen({
         value={quality}
         onSave={(q) => void sendJson('PUT', '/api/tutor/quality', { quality: q }).catch(() => {}).finally(onRecorded)}
       />
+      {categories && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+          <span className="font-medium">Save new recordings in</span>
+          <CategoryPicker
+            label="Category for new recordings"
+            names={categories.names}
+            value={categories.current}
+            onPick={(name) =>
+              void sendJson('PUT', '/api/tutor/category', { name })
+                .then(() => setRecError(null), (e: Error) => setRecError(e.message))
+                .finally(onRecorded)
+            }
+          />
+          {recordingHere && <span className="text-xs text-ink-3">From the next recording on.</span>}
+        </div>
+      )}
       {popup &&
         createPortal(<StreamView stream={stream} covered={covered} deviceId={device} win={popup} />, popup.document.body)}
       {popup && (
@@ -779,7 +799,7 @@ function RecordBar({ recs }: { recs: TutorRecording[] }) {
 }
 
 /** Tools › Match Viewer's list of recordings (watch, turn log, manage). */
-export function Recordings({ status, onChange }: { status: TutorStatus | null; onChange: () => void }) {
+export function Recordings({ status, onChange }: { status: RecorderStatus | null; onChange: () => void }) {
   const { format } = useFormat();
   const [importing, setImporting] = useState<string | null>(null);
   // A note's link opens its recording at its moment (#/tools/viewer?file=…&t=…).
@@ -790,16 +810,23 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
   const [error, setError] = useState<string | null>(null);
   const [onlyFav, setOnlyFav] = useState(false);
   const [q, setQ] = useState('');
+  /** The category shown: EVERY, a name, or null for Default. */
+  const [picked, setCategory] = useState<string | null>(EVERY);
+  const [renaming, setRenaming] = useState(false);
+  const categories = status?.categories?.names ?? [];
+  const category = picked === null || categories.includes(picked) ? picked : EVERY;
+  const named = category === EVERY ? null : category; // a category of your own, which can be renamed or deleted
   const review = status?.review ?? null;
   const reviewing = !!review && !review.finishedAt;
   const all = status?.recordings ?? [];
   // Search: file name, opponent, result and the Pokémon in it (every word must match).
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   const haystack = (r: TutorRecording) => [r.file, r.opponent ?? '', r.result ?? '', ...(r.pokemon ?? [])].join(' ').toLowerCase();
-  const shown = all.filter((r) => (!onlyFav || r.favorite) && words.every((w) => haystack(r).includes(w)));
+  const inCategory = category === EVERY ? all : all.filter((r) => (r.category ?? null) === category);
+  const shown = inCategory.filter((r) => (!onlyFav || r.favorite) && words.every((w) => haystack(r).includes(w)));
   const compressing = new Set(status?.compressing ?? []);
   const quality = status?.quality ?? DEFAULT_RECORDING_QUALITY;
-  const url = (r: TutorRecording) => `/api/tutor/recordings/${encodeURIComponent(r.file)}`;
+  const url = (r: { file: string }) => `/api/tutor/recordings/${encodeURIComponent(r.file)}`;
   const act = async (fn: () => Promise<unknown>) => {
     setError(null);
     try {
@@ -824,6 +851,7 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
         if (!res.ok) throw new Error('The import stopped part-way.');
       }
       await sendJson('POST', '/api/tutor/recording', { on: false, file: rec.file });
+      if (named) await sendJson('PUT', `${url(rec)}/category`, { category: named }); // imported while looking at it
     } catch (e) {
       setError(e instanceof ApiError || e instanceof Error ? e.message : String(e));
     }
@@ -836,6 +864,19 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
     if (!window.confirm(`Delete “${r.file}” and its turn log?${warn} This can’t be undone.`)) return;
     if (open === r.file) setOpen(null);
     void act(() => sendJson('DELETE', url(r)));
+  };
+
+  const move = (r: CategorizedRecording, to: string | null) => act(() => sendJson('PUT', `${url(r)}/category`, { category: to }));
+  const categoryUrl = (name: string) => `/api/tutor/categories/${encodeURIComponent(name)}`;
+  const rename = (from: string, to: string) =>
+    act(async () => {
+      await sendJson('PATCH', categoryUrl(from), { name: to });
+      setCategory(to);
+      setRenaming(false);
+    });
+  const removeCategory = (name: string) => {
+    if (!window.confirm(`Delete the category “${name}”? Its recordings are kept and go back to Default.`)) return;
+    void act(() => sendJson('DELETE', categoryUrl(name)));
   };
 
   const start = async (r: TutorRecording) => {
@@ -855,7 +896,27 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
       title="Your recordings"
       subtitle="Turn-by-turn log of a recorded game."
     >
-      <RecordBar recs={all} />
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+        <span className="font-medium">Category</span>
+        {named && renaming ? (
+          <CategoryName key={named} initial={named} button="Rename" onSave={(to) => void rename(named, to)} onCancel={() => setRenaming(false)} />
+        ) : (
+          <>
+            <CategoryPicker label="Show a category" names={categories} value={category} every onPick={setCategory} />
+            {named && (
+              <>
+                <button type="button" className="text-ink-2 hover:text-ink hover:underline" onClick={() => setRenaming(true)}>
+                  Rename
+                </button>
+                <button type="button" className="text-ink-2 hover:text-ink hover:underline" onClick={() => removeCategory(named)}>
+                  Delete category
+                </button>
+              </>
+            )}
+          </>
+        )}
+      </div>
+      <RecordBar recs={inCategory} />
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <label className={`${SUBTLE} cursor-pointer`}>
           Import a video…
@@ -899,7 +960,13 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
       {!all.length ? (
         <Empty>No recordings yet: record a match from the Switch screen (or turn on Auto-record matches), or import a video.</Empty>
       ) : !shown.length ? (
-        <Empty>{q ? 'No recordings match your search.' : 'No favorites yet: star a recording to keep it at the top.'}</Empty>
+        <Empty>
+          {q
+            ? 'No recordings match your search.'
+            : !inCategory.length
+              ? 'No recordings in this category yet: pick it on a recording, or under the Switch screen for new ones.'
+              : 'No favorites yet: star a recording to keep it at the top.'}
+        </Empty>
       ) : (
         <ul className="divide-y divide-line">
           {shown.map((r) => (
@@ -915,7 +982,7 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                 >
                   {r.favorite ? '★' : '☆'}
                 </button>
-                <span className="min-w-0 flex-1 truncate" title={r.file}>
+                <span className="min-w-0 flex-1 basis-96 truncate" title={r.file}>
                   <span className="font-medium">{recordingTitle(r)}</span>
                   <ResultBadge result={r.result} />
                   {r.opponent &&
@@ -939,6 +1006,7 @@ export function Recordings({ status, onChange }: { status: TutorStatus | null; o
                 <span className="text-xs text-ink-3">
                   {dateTime(r.modifiedAt)} · {mb(r.size)}
                 </span>
+                <CategoryPicker label={`Category of ${r.file}`} names={categories} value={r.category ?? null} onPick={(to) => void move(r, to)} />
                 <button
                   type="button"
                   className={SUBTLE}

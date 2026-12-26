@@ -46,6 +46,7 @@ python3 scripts/export_names.py
 | Change | Where |
 | --- | --- |
 | The recording / viewer screens | `web/src/components/MatchScreen.tsx`, the two pages |
+| Recording categories | `server/src/routes/tutor.ts` (`categories.json` in the save folder), `web/src/components/Categories.tsx`, used in `MatchScreen.tsx` |
 | What the reader understands | `sim/tutor/frames.py`, `tracker.py` |
 | Team preview (icons, badges, gender, your cards) | `sim/tutor/preview.py`; reference icons `sim/icons/` from `npm run icons` (`scripts/import_icons.py`, PokeAPI HOME renders, not committed); rows settled by the battle in `tracker.settled_preview` |
 | OCR (per OS) | `sim/tutor/ocr.py`: Vision on a Mac, Tesseract elsewhere, `TUTOR_OCR` overrides |

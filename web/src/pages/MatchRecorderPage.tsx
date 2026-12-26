@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { TutorStatus } from '@sablemetrics/shared';
+import type { RecorderStatus } from '../components/Categories';
 import { ToolsTabs } from '../components/ToolsTabs';
 import { SwitchScreen, setWatching, usePoll } from '../components/MatchScreen';
 import { href } from '../lib/router';
@@ -13,7 +13,7 @@ import { useT } from '../lib/i18n';
  */
 export function MatchRecorderPage() {
   const t = useT();
-  const status = usePoll<TutorStatus>('/api/tutor', 1500);
+  const status = usePoll<RecorderStatus>('/api/tutor', 1500);
   const [screenOn, setScreenOn] = useState(false);
   return (
     <div className="space-y-4">
@@ -34,6 +34,7 @@ export function MatchRecorderPage() {
         recording={status.data?.recording ?? null}
         onRecorded={status.refresh}
         quality={status.data?.quality}
+        categories={status.data?.categories}
       />
       <p className="text-sm text-ink-3">
         <b>Stream overlay:</b> while Auto-record is detecting matches, add{' '}

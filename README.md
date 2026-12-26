@@ -12,7 +12,7 @@ It is a practice and review tool: it records and reads your own games. It gives 
 2. **Match Recorder:** turn the Switch screen on, then Record, or **Auto-record matches** (starts at team
    preview, stops after the result, with turn markers).
 3. **Match Viewer:** your recordings: play them (speed controls, turn markers), the turn log, search,
-   favourites, compress, delete, or import a video (an OBS recording, …).
+   favourites, categories (one per tournament, say), compress, delete, or import a video (an OBS recording, …).
 4. **Streamer Mode** covers the screens that show your plans, and can open a second, covered window for OBS.
 
 The screen reader (auto recording and turn logs) needs **Python 3.10+** on the computer: Professor's Eye sets

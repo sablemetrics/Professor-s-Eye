@@ -1,4 +1,4 @@
-import type { TutorStatus } from '@sablemetrics/shared';
+import type { RecorderStatus } from '../components/Categories';
 import { ToolsTabs } from '../components/ToolsTabs';
 import { Recordings, usePoll } from '../components/MatchScreen';
 import { useT } from '../lib/i18n';
@@ -10,7 +10,7 @@ import { useT } from '../lib/i18n';
  */
 export function MatchViewerPage() {
   const t = useT();
-  const status = usePoll<TutorStatus>('/api/tutor', 1500);
+  const status = usePoll<RecorderStatus>('/api/tutor', 1500);
   return (
     <div className="space-y-4">
       <ToolsTabs active="viewer" />

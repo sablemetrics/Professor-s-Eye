@@ -71,6 +71,9 @@ export function writeTeamArg(v: unknown, name: string, invalid: (message: string
  * GET  /api/tutor/location             the save folder; PUT { dir } sets it   (this Mac only)
  * POST /api/tutor/location/choose      pick the save folder in a Finder dialog (this Mac only)
  * PUT  /api/tutor/recordings/:file/favorite  { favorite } star / unstar a recording
+ * PUT  /api/tutor/recordings/:file/category  { category } move a recording to a category (new names are added; null: Default)
+ * PUT  /api/tutor/category             { name } the category new Switch-screen recordings go into (same rules)
+ * PATCH /api/tutor/categories/:name    { name } rename a category; DELETE: remove it (its recordings go back to Default)
  * DELETE /api/tutor/recordings/:file   delete a recording and its turn log (not while in use)
  * GET  /api/tutor/recordings/:file/video  the recording itself (Range requests, for the page's player)
  * POST /api/tutor/frame                a JPEG / PNG frame from the page's Switch screen: written to the
@@ -137,6 +140,12 @@ export interface TurnNote {
   text: string;
   tags: (typeof NOTE_TAGS)[number][];
   createdAt: string;
+}
+/** Your recording categories (categories.json in the save folder). A recording in none of them is in Default (null). */
+export interface RecordingCategories {
+  names: string[];
+  /** Where new Switch-screen recordings go. */
+  current: string | null;
 }
 /** A turn up to this long before a recording started still belongs to it (clock differences). */
 const RECORDING_SLACK_S = 5;
@@ -259,8 +268,53 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     delete all[k];
     saveNotes(all);
   };
-  const recordings = (): TutorRecording[] => {
+  // Categories: like the notes, by the recording's name without its extension (`of`), so compressing keeps them.
+  const catPath = () => path.join(dir, 'categories.json');
+  const categories = (): RecordingCategories & { of: Record<string, string> } => {
+    let j: Partial<RecordingCategories & { of: Record<string, string> }> | null = null;
+    try {
+      j = JSON.parse(fs.readFileSync(catPath(), 'utf8'));
+    } catch {
+      /* none yet */
+    }
+    const names = Array.isArray(j?.names) ? j.names.filter((n) => typeof n === 'string') : [];
+    return { names, current: names.find((n) => n === j?.current) ?? null, of: { ...j?.of } };
+  };
+  const saveCategories = (c: ReturnType<typeof categories>) => {
+    c.names.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(`${catPath()}.part`, JSON.stringify(c, null, 1));
+    fs.renameSync(`${catPath()}.part`, catPath());
+  };
+  const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  /** The category meant by a name as typed: an existing one (case ignored), a new one (added to `c`), or null for Default. */
+  const categoryNamed = (c: RecordingCategories, typed: string | null): string | null => {
+    const name = (typed ?? '').trim();
+    if (!name || sameName(name, 'Default')) return null;
+    const known = c.names.find((n) => sameName(n, name));
+    if (!known) c.names.push(name);
+    return known ?? name;
+  };
+  /** Put a recording in a category (null: Default). */
+  const setCategory = (file: string, typed: string | null) => {
+    const c = categories();
+    const name = categoryNamed(c, typed);
+    if (name) c.of[noteKey(file)] = name;
+    else delete c.of[noteKey(file)];
+    saveCategories(c);
+    return name;
+  };
+  const moveCategory = (from: string, to: string | null) => {
+    const c = categories();
+    const name = c.of[noteKey(from)];
+    if (!name) return;
+    delete c.of[noteKey(from)];
+    if (to) c.of[noteKey(to)] = name;
+    saveCategories(c);
+  };
+  const recordings = (): (TutorRecording & { category: string | null })[] => {
     const fav = favorites();
+    const cats = categories();
     let files: string[];
     try {
       files = fs.readdirSync(dir).filter((f) => VIDEO.test(f));
@@ -296,6 +350,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
           hasLog,
           reviewed,
           favorite: fav.has(file),
+          category: cats.names.find((n) => n === cats.of[noteKey(file)]) ?? null,
           ...meta,
           compressed: codecs.get(key) === 'hevc',
         };
@@ -320,11 +375,12 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     return child;
   };
 
-  app.get('/api/tutor', async (): Promise<TutorStatus> => ({
+  app.get('/api/tutor', async (): Promise<TutorStatus & { categories: RecordingCategories }> => ({
     python: fs.existsSync(python),
     live: null,
     review,
     recordings: recordings(),
+    categories: (({ names, current }) => ({ names, current }))(categories()),
     recording: recordingNow(),
     watch,
     compressing: [...compressing],
@@ -445,6 +501,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     const fav = favorites();
     if (fav.delete(file)) saveFavorites(fav.add(to));
     moveNotes(file, to);
+    moveCategory(file, to);
     return to;
   };
   /** Compress a recording to HEVC .mp4 (queued, one at a time); the original is replaced on success. */
@@ -520,6 +577,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       fs.writeFileSync(path.join(dir, file), '');
       const u: TutorUpload = { file, startedAt: d.toISOString(), bytes: 0, kind: b.name ? 'import' : 'record', ...(b.auto && { auto: true }) };
       uploads.set(file, u);
+      if (u.kind === 'record') setCategory(file, categories().current);
       // The bitrate to record at: the chosen quality's (the page's MediaRecorder uses it).
       return reply.code(201).send({ recording: u, videoBitsPerSecond: recordingQuality(quality()).recordBps });
     },
@@ -688,6 +746,60 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     },
   );
 
+  // ── Categories ──
+  const categoryName = { type: 'string', maxLength: 60 };
+  app.put<{ Params: { file: string }; Body: { category: string | null } }>(
+    '/api/tutor/recordings/:file/category',
+    { schema: { body: { type: 'object', required: ['category'], additionalProperties: false, properties: { category: { anyOf: [{ type: 'null' }, categoryName] } } } } },
+    async (req, reply) => {
+      const file = recording(req.params.file);
+      if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
+      return { file, category: setCategory(file, req.body.category) };
+    },
+  );
+  app.put<{ Body: { name: string | null } }>(
+    '/api/tutor/category',
+    { schema: { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: { anyOf: [{ type: 'null' }, categoryName] } } } } },
+    async (req) => {
+      const c = categories();
+      c.current = categoryNamed(c, req.body.name);
+      saveCategories(c);
+      return { current: c.current };
+    },
+  );
+  /** Rename a category everywhere it's used, or (to null) remove it: its recordings go back to Default. */
+  const changeCategory = (c: ReturnType<typeof categories>, from: string, to: string | null) => {
+    c.names = c.names.flatMap((n) => (n !== from ? [n] : to ? [to] : []));
+    if (c.current === from) c.current = to;
+    for (const [k, n] of Object.entries(c.of))
+      if (n === from) {
+        if (to) c.of[k] = to;
+        else delete c.of[k];
+      }
+    saveCategories(c);
+  };
+  app.patch<{ Params: { name: string }; Body: { name: string } }>(
+    '/api/tutor/categories/:name',
+    { schema: { body: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: categoryName } } } },
+    async (req, reply) => {
+      const c = categories();
+      const from = req.params.name;
+      const to = req.body.name.trim();
+      if (!c.names.includes(from)) return reply.code(404).send({ error: 'category', message: 'No such category.' });
+      if (!to) return reply.code(400).send({ error: 'name', message: 'Give the category a name.' });
+      if (sameName(to, 'Default') || c.names.some((n) => n !== from && sameName(n, to)))
+        return reply.code(409).send({ error: 'name', message: `There’s already a category called “${to}”.` });
+      changeCategory(c, from, to);
+      return { name: to };
+    },
+  );
+  app.delete<{ Params: { name: string } }>('/api/tutor/categories/:name', async (req, reply) => {
+    const c = categories();
+    if (!c.names.includes(req.params.name)) return reply.code(404).send({ error: 'category', message: 'No such category.' });
+    changeCategory(c, req.params.name, null);
+    return reply.code(204).send();
+  });
+
   app.delete<{ Params: { file: string } }>('/api/tutor/recordings/:file', async (req, reply) => {
     const file = recording(req.params.file);
     if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
@@ -701,6 +813,7 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     const fav = favorites();
     if (fav.delete(file)) saveFavorites(fav);
     moveNotes(file, null);
+    moveCategory(file, null);
     return reply.code(204).send();
   });
 
