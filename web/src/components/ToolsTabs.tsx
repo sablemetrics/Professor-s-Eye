@@ -6,7 +6,7 @@ import { useT } from '../lib/i18n';
  * same name, props and keys for the recording tools, so the shared pages (MatchRecorderPage,
  * MatchViewerPage) import it unchanged. Not shared: see scripts/shared-files.mjs.
  */
-export type ToolKey = 'recorder' | 'viewer' | 'teams' | 'review' | 'results';
+export type ToolKey = 'recorder' | 'viewer' | 'teams' | 'review' | 'results' | 'settings';
 
 export const TOOLS: { key: ToolKey; path: string; label: string }[] = [
   { key: 'recorder', path: '/tools/recorder', label: 'Match Recorder' },
@@ -14,6 +14,7 @@ export const TOOLS: { key: ToolKey; path: string; label: string }[] = [
   { key: 'teams', path: '/tools/teams', label: 'Teams' },
   { key: 'review', path: '/tools/review', label: 'Review' },
   { key: 'results', path: '/tools/results', label: 'Results Log' },
+  { key: 'settings', path: '/tools/settings', label: 'Settings' },
 ];
 
 export function ToolsTabs({ active }: { active?: ToolKey }) {

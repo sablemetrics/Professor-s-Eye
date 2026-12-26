@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import type { TeamRef } from '@sablemetrics/shared';
 import { DEFAULT_RECORDING_QUALITY, RECORDING_QUALITIES, recordingQuality } from '@sablemetrics/shared';
 import type { TutorBoxTeam, TutorRecording, TutorReviewJob, TutorStatus, TutorUpload, TutorWatch } from '@sablemetrics/shared';
+import { DLSS_SCHEMA, type DlssSettings } from '../dlss';
 import { DATA_DIR, REPLAYS_DIR, REPO_ROOT } from '../paths';
 
 /**
@@ -70,6 +71,7 @@ export function writeTeamArg(v: unknown, name: string, invalid: (message: string
  * POST /api/tutor/recordings/open      open the save folder in Finder        (this Mac only)
  * GET  /api/tutor/location             the save folder; PUT { dir } sets it   (this Mac only)
  * POST /api/tutor/location/choose      pick the save folder in a Finder dialog (this Mac only)
+ * POST /api/tutor/recordings/:file/export    { settings? } a copy into Exports/, through DLSS with settings (GET, DELETE …/export: the job)
  * PUT  /api/tutor/recordings/:file/favorite  { favorite } star / unstar a recording
  * PUT  /api/tutor/recordings/:file/category  { category } move a recording to a category (new names are added; null: Default)
  * PUT  /api/tutor/category             { name } the category new Switch-screen recordings go into (same rules)
@@ -96,6 +98,8 @@ export interface TutorOptions {
   /** How a clip is cut from a recording (from / length in seconds; tests stub). */
   clip?: (input: string, output: string, from: number, length: number) => { cmd: string; args: string[] };
   probe?: (file: string) => string | null;
+  /** Export a recording through DLSS into a new file (dlss.ts; tests stub). */
+  dlss?: (input: string, output: string, settings: DlssSettings, onProgress: (done: number) => void) => { done: Promise<void>; cancel: () => void };
   open?: (dir: string) => { cmd: string; args: string[] };
   chooseFolder?: () => Promise<string | null>;
   /** A team read from the Box screen or a team summary changed: save it (the shared Teams/ folder); returns its name. */
@@ -811,7 +815,8 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
     const inUse =
       (review?.file === file && !review.finishedAt) ||
       uploads.has(file) ||
-      compressing.has(file);
+      compressing.has(file) ||
+      (exportJob?.file === file && !exportJob.finishedAt);
     if (inUse) return reply.code(409).send({ error: 'in_use', message: 'This recording is in use (recording, importing, compressing or being read): wait for it to finish.' });
     fs.rmSync(path.join(dir, file), { force: true });
     fs.rmSync(logPath(file), { force: true });
@@ -940,6 +945,49 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
       .send(fs.createReadStream(file));
   });
 
+
+  // ── Export: a new video in Exports/ in the recordings folder, as it is or through DLSS; the recording itself isn't touched ──
+  let exportJob: { file: string; output: string; progress: number; finishedAt: string | null; error: string | null } | null = null;
+  let cancelExport = () => {};
+  app.addHook('onClose', async () => cancelExport());
+  app.post<{ Params: { file: string }; Body: { settings?: DlssSettings } }>(
+    '/api/tutor/recordings/:file/export',
+    { schema: { body: { type: 'object', additionalProperties: false, properties: { settings: DLSS_SCHEMA } } } },
+    async (req, reply) => {
+      const file = recording(req.params.file);
+      if (!file) return reply.code(404).send({ error: 'recording', message: 'No such recording.' });
+      const { settings } = req.body;
+      if (settings && !opts.dlss) return reply.code(501).send({ error: 'dlss', message: 'DLSS isn’t available on this computer.' });
+      if (uploads.has(file) || compressing.has(file)) return reply.code(409).send({ error: 'in_use', message: 'Still recording, importing or compressing: wait for it to finish.' });
+      if (exportJob && !exportJob.finishedAt) return reply.code(409).send({ error: 'running', message: `Already exporting ${exportJob.file}.` });
+      const out = path.join(dir, 'Exports');
+      fs.mkdirSync(out, { recursive: true });
+      const ext = settings ? '.mp4' : path.extname(file);
+      const base = `${file.slice(0, -path.extname(file).length)}${settings ? ' DLSS' : ''}`;
+      let name = `${base}${ext}`;
+      for (let n = 2; fs.existsSync(path.join(out, name)); n++) name = `${base} (${n})${ext}`;
+      const job = (exportJob = { file, output: name, progress: 0, finishedAt: null as string | null, error: null as string | null });
+      const part = path.join(out, `${name}.part`);
+      const run = settings ? opts.dlss!(path.join(dir, file), part, settings, (p) => (job.progress = p)) : { done: fs.promises.copyFile(path.join(dir, file), part), cancel: () => {} };
+      cancelExport = run.cancel;
+      void run.done
+        .then(() => fs.renameSync(part, path.join(out, name)))
+        .catch((e: Error) => {
+          job.error = e.message;
+          fs.rmSync(part, { force: true, maxRetries: 5, retryDelay: 100 });
+        })
+        .finally(() => {
+          job.finishedAt = new Date().toISOString();
+          cancelExport = () => {};
+        });
+      return reply.code(202).send(job);
+    },
+  );
+  app.get<{ Params: { file: string } }>('/api/tutor/recordings/:file/export', async (req) => ({ job: exportJob?.file === req.params.file ? exportJob : null }));
+  app.delete<{ Params: { file: string } }>('/api/tutor/recordings/:file/export', async (req, reply) => {
+    if (exportJob?.file === req.params.file) cancelExport();
+    return reply.code(204).send();
+  });
 
   // ── Stream overlay (#/overlay, an OBS Browser Source): only what the screen already shows, read by the Match
   // Recorder's detector: the phase, the turn, team preview, each side's Pokémon in play with their HP as read, and how

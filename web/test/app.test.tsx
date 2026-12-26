@@ -3,6 +3,7 @@ import { pageFor, statusText, type ProfEyeStatus } from '../src/App';
 import { MatchRecorderPage } from '../src/pages/MatchRecorderPage';
 import { MatchViewerPage } from '../src/pages/MatchViewerPage';
 import { ReviewPage } from '../src/pages/ReviewPage';
+import { SettingsPage } from '../src/pages/SettingsPage';
 import { TOOLS } from '../src/components/ToolsTabs';
 
 const S: ProfEyeStatus = {
@@ -22,7 +23,8 @@ describe("Professor's Eye’s shell", () => {
     expect(pageFor('/tools/recorder').type).toBe(MatchRecorderPage);
     expect(pageFor('/tools/viewer').type).toBe(MatchViewerPage);
     expect(pageFor('/tools/tutor').type).toBe(MatchRecorderPage); // the Live Tutor is gone: old links land on the recorder
-    expect(TOOLS.map((t) => t.path)).toEqual(['/tools/recorder', '/tools/viewer', '/tools/teams', '/tools/review', '/tools/results']);
+    expect(TOOLS.map((t) => t.path)).toEqual(['/tools/recorder', '/tools/viewer', '/tools/teams', '/tools/review', '/tools/results', '/tools/settings']);
+    expect(pageFor('/tools/settings').type).toBe(SettingsPage);
     expect(pageFor('/tools/review').type).toBe(ReviewPage);
   });
 

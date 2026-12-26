@@ -51,12 +51,17 @@ python3 scripts/export_names.py
 | Team preview (icons, badges, gender, your cards) | `sim/tutor/preview.py`; reference icons `sim/icons/` from `npm run icons` (`scripts/import_icons.py`, PokeAPI HOME renders, not committed); rows settled by the battle in `tracker.settled_preview` |
 | OCR (per OS) | `sim/tutor/ocr.py`: Vision on a Mac, Tesseract elsewhere, `TUTOR_OCR` overrides |
 | An OS-specific step (folder picker, encoder) | `server/src/platform.ts` (Professor's Eye only) |
+| DLSS (Windows, GeForce RTX) | the helper `native/dlss/` (C++; `app/build.mjs` builds it into `dist/bin` when Visual Studio's C++ tools are there), exports and `GET /api/capabilities` in `server/src/dlss.ts`, every video shown (live, stream window, pop-out, replays) `app/src/dlssLive.ts` + `preload.ts` → `web/src/lib/dlss.ts` (finished frames go from the helper straight to the page over a loopback connection; never as shared GPU textures, which hung the driver), settings `web/src/pages/SettingsPage.tsx`, the rest of the controls `web/src/components/Dlss.tsx`; FPS counter for every video, with or without DLSS: `web/src/components/Fps.tsx` |
 | The companion link | `server/src/sablemetrics.ts` |
 | Your team, View Opponent's Team | `server/src/opponent.ts` (`/api/my-teams`, `/api/opponent-team`: best-matching team, mismatch), the calcs `server/src/reverse.ts` (game data `sim/dex.json` from `npm run names`), `web/src/components/MyTeam.tsx`, `OpponentTeam.tsx` |
 | Window, permissions, packaging | `app/src/main.ts`, `app/package.json` `build` |
 
 ## Gotchas
 
+- **DLSS DLLs aren't in the repository** (`/dlss/` is ignored: `nvngx_dlss.dll`, `nvngx_dlssg.dll`, and for DLSS 5 the user's own `nvngx_dlssnr.dll`; never ship them; the packaged app reads them from `ProfessorsEye/dlss` in the save folder). They're looked for in
+  `PROFEYE_DLSS_DIR`, the project's `dlss/`, then `dlss/` in the app's data folder (`ProfessorsEye/dlss`, for a packaged app).
+  NVIDIA's runtime loads every `nvngx_*.dll` in that folder at start, so the helper first checks all their signatures and
+  leaves DLSS off if one isn't as NVIDIA signed it. No DLLs, card or helper: no DLSS controls.
 - **The project folder is `Professors Eye`, with no apostrophe.** electron-builder refuses an output path with shell-special characters ("Invalid output directory"), so `npm run mac-app` and `dist:*` fail under a folder named `Professor's Eye`. The app keeps the apostrophe; code names are `profeye` (packages `@profeye/*`, `PROFEYE_*` variables) and `professorseye` (the save-folder id, `ProfessorsEye/`; bundle id `com.sablemetrics.professorseye`). In TypeScript and JavaScript, write the name in double quotes.
 - **Shared files stay general.** A shared file that needs something Professor's Eye-specific gets it through an
   option or a same-named module (e.g. `paths.ts`, `ToolsTabs.tsx`, `sim/db.py`), never an edit.

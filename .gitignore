@@ -12,3 +12,6 @@ sim/tutor/.build/
 # The Mac app (npm run mac-app builds it here)
 /Professor's Eye.app/
 sim/icons/
+
+# NVIDIA's DLSS DLLs: too large for GitHub, and theirs to distribute
+/dlss/

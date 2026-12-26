@@ -13,9 +13,13 @@ import { OpponentTeam } from './OpponentTeam';
 import { TurnNotes } from './TurnNotes';
 import { ClipMaker } from './ClipMaker';
 import { CategoryName, CategoryPicker, EVERY, type CategorizedRecording, type RecorderStatus, type RecordingCategories } from './Categories';
+import { DlssStatus, ExportVideo } from './Dlss';
+import { Fps, fpsShown } from './Fps';
+import { savedDlss, usableDlss, useDlss, useDlssInfo } from '../lib/dlss';
 import { linkTarget } from '../lib/notes';
 import { href, useRoute } from '../lib/router';
 import { load, save } from '../lib/storage';
+import { addToTally } from '../lib/tally';
 
 /**
  * The Switch screen (Match Recorder: records only, no advice) and your recorded matches (Match Viewer).
@@ -99,6 +103,31 @@ export function cameraOrder<T extends { deviceId: string; label: string }>(cams:
  * the screen, a frame goes to it every FRAME_MS (skipped while the last is still uploading). Needs
  * a secure page (localhost on the computer the card is plugged into).
  */
+/** A second window the page draws into: it (null while closed) and what opens it. It closes with this page. */
+function usePopup(name: string, title: string, onBlocked: () => void) {
+  const [popup, setPopup] = useState<Window | null>(null);
+  const open = () => {
+    const w = window.open('', name, 'popup,width=1280,height=720');
+    if (!w) return onBlocked();
+    w.document.title = title;
+    w.document.body.replaceChildren();
+    w.document.body.style.cssText = 'margin:0;background:#000;overflow:hidden';
+    setPopup(w);
+  };
+  useEffect(() => {
+    if (!popup) return;
+    const t = setInterval(() => popup.closed && setPopup(null), 500); // closed by the user
+    const close = () => popup.close();
+    window.addEventListener('pagehide', close); // Sablemetrics closed or reloaded: take it along
+    return () => {
+      clearInterval(t);
+      window.removeEventListener('pagehide', close);
+      close(); // the Switch screen left the page
+    };
+  }, [popup]);
+  return [popup, open] as const;
+}
+
 export function SwitchScreen({
   on,
   onChange,
@@ -253,26 +282,10 @@ export function SwitchScreen({
   // Stream window: a second window with the same picture under Streamer Mode's covers, always muted
   // (the sound stays here), for streaming software to capture (OBS: Window Capture). This window then
   // shows the full picture, so you play from it as usual.
-  const [popup, setPopup] = useState<Window | null>(null);
-  const openPopup = () => {
-    const w = window.open('', 'sablemetrics-stream', 'popup,width=1280,height=720');
-    if (!w) return setError('The stream window was blocked: allow pop-ups for Sablemetrics and try again.');
-    w.document.title = 'Sablemetrics · Stream';
-    w.document.body.replaceChildren();
-    w.document.body.style.cssText = 'margin:0;background:#000;overflow:hidden';
-    setPopup(w);
-  };
-  useEffect(() => {
-    if (!popup) return;
-    const t = setInterval(() => popup.closed && setPopup(null), 500); // closed by the user
-    const close = () => popup.close();
-    window.addEventListener('pagehide', close); // Sablemetrics closed or reloaded: take it along
-    return () => {
-      clearInterval(t);
-      window.removeEventListener('pagehide', close);
-    };
-  }, [popup]);
-  useEffect(() => () => popup?.close(), [popup]); // the Switch screen left the page
+  const blocked = () => setError('The window was blocked: allow pop-ups for Sablemetrics and try again.');
+  const [popup, openPopup] = usePopup('sablemetrics-stream', 'Sablemetrics · Stream', blocked);
+  // Pop-out: the picture as it is here (covered only when it's covered here), in a window of its own to play from.
+  const [popout, openPopout] = usePopup('sablemetrics-switch', 'Switch screen', blocked);
 
   // Recording: the browser records the stream (MediaRecorder) and uploads it in 2 s chunks, in order;
   // the server compresses it to HEVC when it stops (both bitrates from the Recording quality setting).
@@ -316,8 +329,16 @@ export function SwitchScreen({
     }
     onRecorded();
   };
+  // An auto-recorded match counts once, when its recording stops: the WON / LOST screen can still correct the result before.
+  const countMatch = () => {
+    const a = auto.current;
+    const o = a.on && recorder.current ? outcome(a.result) : null;
+    a.on = false;
+    a.result = null;
+    if (o) addToTally(o);
+  };
   const stopRecording = () => {
-    auto.current.on = false;
+    countMatch();
     if (recorder.current) {
       recorder.current.stop();
       recorder.current = null;
@@ -326,8 +347,23 @@ export function SwitchScreen({
   useEffect(() => {
     if (!stream && recorder.current) stopRecording(); // the screen was turned off
   }, [stream]);
-  useEffect(() => () => recorder.current?.stop(), []);
+  useEffect(
+    () => () => {
+      countMatch();
+      recorder.current?.stop();
+    },
+    [],
+  );
   const recordingHere = !!recorder.current || !!recording;
+
+  // DLSS: a canvas over the video (and the stream window's picture). Only what's shown: the recorder, the detector's frames
+  // and Streamer Mode's check all use the capture card's own stream.
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const dlssInfo = useDlssInfo();
+  const [dlssSettings] = useState(savedDlss);
+  const [fps] = useState(fpsShown);
+  const dlssLive = !!dlssInfo?.live && dlssInfo.available && dlssSettings.on;
+  const dlss = useDlss(dlssLive ? stream : null, canvas, dlssInfo ? usableDlss(dlssInfo, dlssSettings) : dlssSettings);
 
   // Streamer Mode: every video frame → 32×18 thumbnail → hide / show (lib/streamer), covering at once.
   const filtering = streamer || !!popup; // the stream window always has the covers
@@ -396,7 +432,7 @@ export function SwitchScreen({
     const t = setTimeout(() => setRegistered(null), 5000);
     return () => clearTimeout(t);
   }, [registered]);
-  const auto = useRef({ on: false, starting: false, skip: false });
+  const auto = useRef({ on: false, starting: false, skip: false, result: null as string | null });
   useEffect(() => {
     if (!watching || !stream) return setPhase(null);
     let alive = true;
@@ -407,9 +443,11 @@ export function SwitchScreen({
       setBoxTeam(st.box ?? null);
       const a = auto.current;
       if (st.phase === 'idle' || st.phase === 'ended') a.skip = false;
+      if (a.on && st.result) a.result = st.result;
       if ((st.phase === 'preview' || st.phase === 'battle') && !recorder.current && !a.starting && !a.skip) {
         a.starting = true;
         a.on = true;
+        a.result = null;
         await record(true);
         a.starting = false;
       }
@@ -490,6 +528,16 @@ export function SwitchScreen({
               {popup ? 'Close stream window' : 'Stream window'}
             </button>
           )}
+          {(on || popout) && (
+            <button
+              type="button"
+              className={popout ? PRIMARY : SUBTLE}
+              title="Opens the picture in a window of its own that you can resize and move to another screen. Double-click it for full screen. The sound keeps playing from this window."
+              onClick={() => (popout ? popout.close() : openPopout())}
+            >
+              {popout ? 'Close pop-out' : 'Pop out'}
+            </button>
+          )}
           {on && error && <span className="text-xs text-ink-3">{error}</span>}
           <span className="flex-1" />
           {devices.length > 1 && (
@@ -529,6 +577,9 @@ export function SwitchScreen({
           {on ? (
             <>
               <video ref={video} autoPlay playsInline muted={muted} className="aspect-video max-h-full w-full object-contain" />
+              {/* Above the video, under Streamer Mode's cover, which stays 0.8 s after the plans are gone: longer than DLSS lags. */}
+              <canvas ref={canvas} aria-hidden="true" className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${dlss.on ? '' : 'hidden'}`} />
+              {fps && <Fps video={video} drawn={dlss.on ? dlss.drawn : null} />}
               {hideNow && (
                 <div className="absolute inset-0 flex items-center justify-center bg-black text-sm font-medium text-white/60" role="status">
                   Streamer Mode
@@ -564,8 +615,11 @@ export function SwitchScreen({
           {recordingHere && <span className="text-xs text-ink-3">From the next recording on.</span>}
         </div>
       )}
+      {/* Leaving this page ends a recording: no link away during one. */}
+      {dlssInfo?.live && <DlssStatus info={dlssInfo} on={dlssSettings.on} state={on ? dlss : null} link={!recordingHere} />}
       {popup &&
-        createPortal(<StreamView stream={stream} covered={covered} deviceId={device} win={popup} />, popup.document.body)}
+        createPortal(<StreamView stream={stream} covered={covered} deviceId={device} win={popup} dlss={dlss} fps={fps} />, popup.document.body)}
+      {popout && createPortal(<StreamView stream={stream} covered={hideNow} deviceId={device} win={popout} dlss={dlss} fps={fps} />, popout.document.body)}
       {popup && (
         <p className="mt-2 text-xs text-ink-3">
           Stream window open: capture it in OBS (Window Capture, “Sablemetrics · Stream”). It has Streamer Mode’s covers and no
@@ -578,12 +632,12 @@ export function SwitchScreen({
 }
 
 /**
- * The stream window's content (rendered into the pop-up): the capture card's picture, muted, under
- * Streamer Mode's cover. It plays the main window's stream; if that browser won't play a stream from
+ * The content of the stream window and the pop-out (rendered into them): the capture card's picture, muted, under
+ * Streamer Mode's cover; double-click for full screen. It plays the main window's stream; if that browser won't play a stream from
  * another window, it opens the card's video itself (video only, so there's still one sound output).
  * Inline styles: the pop-up has none of the app's CSS. Exported for tests.
  */
-export function StreamView({ stream, covered, deviceId, win }: { stream: MediaStream | null; covered: boolean; deviceId: string; win: Window }) {
+export function StreamView({ stream, covered, deviceId, win, dlss, fps }: { stream: MediaStream | null; covered: boolean; deviceId: string; win: Window; dlss: Pick<ReturnType<typeof useDlss>, 'on' | 'view' | 'drawn'>; fps: boolean }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const v = ref.current;
@@ -608,8 +662,13 @@ export function StreamView({ stream, covered, deviceId, win }: { stream: MediaSt
   }, [stream, deviceId, win]);
   const fill = { position: 'absolute', inset: 0, width: '100%', height: '100%' } as const;
   return (
-    <div style={{ position: 'fixed', inset: 0, background: '#000' }}>
+    <div
+      style={{ position: 'fixed', inset: 0, background: '#000' }}
+      onDoubleClick={() => void (win.document.fullscreenElement ? win.document.exitFullscreen() : win.document.documentElement.requestFullscreen())}
+    >
       <video ref={ref} autoPlay playsInline muted style={{ ...fill, objectFit: 'contain' }} />
+      {dlss.on && <canvas ref={dlss.view} style={{ ...fill, objectFit: 'contain' }} />}
+      {fps && <Fps video={ref} drawn={dlss.on ? dlss.drawn : null} />}
       {(covered || !stream) && (
         <div
           role="status"
@@ -1127,6 +1186,14 @@ export function PlaybackSpeed({ rate, onRate }: { rate: number; onRate: (r: numb
 
 function Replay({ rec, version, startAt }: { rec: TutorRecording; version: string; /** Open at this moment (s): a note's link. */ startAt?: number }) {
   const video = useRef<HTMLVideoElement>(null);
+  // DLSS draws under the player, whose own picture is moved out of sight so its controls stay on top. The player's own full
+  // screen would show only itself, so with DLSS or the FPS counter a button makes it all full screen.
+  const frame = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const dlssInfo = useDlssInfo();
+  const [dlssSettings] = useState(savedDlss);
+  const [fps] = useState(fpsShown);
+  const dlss = useDlss(dlssInfo?.live && dlssInfo.available && dlssSettings.on ? video : null, canvas, dlssInfo ? usableDlss(dlssInfo, dlssSettings) : dlssSettings);
   const [rate, setRateState] = useState(savedSpeed);
   const setRate = (r: number) => {
     setRateState(r);
@@ -1198,13 +1265,15 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
   };
   return (
     <div className="mt-2" onKeyDown={onKey}>
-      <div className="relative max-w-3xl">
+      <div ref={frame} className="relative max-w-3xl [&:fullscreen]:max-w-none">
+        <canvas ref={canvas} aria-hidden="true" className={`absolute inset-0 h-full w-full rounded-lg bg-black object-contain ${dlss.on ? '' : 'hidden'}`} />
         <video
           ref={video}
           controls={!loading} // its clock moves while the browser searches: hidden until playback resumes
           preload="metadata"
           src={`/api/tutor/recordings/${encodeURIComponent(rec.file)}/video`}
-          className="aspect-video w-full rounded-lg bg-black"
+          controlsList={dlss.on || fps ? 'nofullscreen' : undefined}
+          className={`relative aspect-video w-full rounded-lg [:fullscreen>&]:aspect-auto [:fullscreen>&]:h-full ${dlss.on ? '[&:not(:fullscreen)]:object-[0_-9999px]' : 'bg-black'}`}
           onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)}
           onLoadedMetadata={(e) => {
             applyRate();
@@ -1220,6 +1289,7 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
             if ((SPEEDS as readonly number[]).includes(r) && r !== rate) setRate(r);
           }}
         />
+        {fps && <Fps video={video} drawn={dlss.on ? dlss.drawn : null} />}
         {loading && (
           <div
             className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-black/50 text-sm text-white"
@@ -1233,6 +1303,12 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
           </div>
         )}
       </div>
+      {dlssInfo?.live && <DlssStatus info={dlssInfo} on={dlssSettings.on} state={dlss} />}
+      {(dlss.on || fps) && (
+        <button type="button" className={`${SUBTLE} mt-2`} onClick={() => void frame.current?.requestFullscreen()}>
+          Full screen
+        </button>
+      )}
       {log && <YourTeam log={log} />}
       <PlaybackSpeed rate={rate} onRate={setRate} />
       {!rec.compressed && marks.length > 0 && (
@@ -1240,6 +1316,7 @@ function Replay({ rec, version, startAt }: { rec: TutorRecording; version: strin
       )}
       <TurnMarkers marks={marks} current={current} onSeek={(i) => void seek(i)} />
       <ClipMaker file={rec.file} marks={marks} duration={duration} />
+      <ExportVideo file={rec.file} />
       <TurnNotes file={rec.file} marks={marks} now={now + LEAD_IN} onSeek={(t) => void seekTo(t - LEAD_IN, 'Loading your note…', current)} />
       {log && <GameLog log={log} />}
     </div>
@@ -1342,11 +1419,41 @@ export function describeClue(c: TutorSpeedClue): string {
   return `${c.order.map(name).join(' > ')}${notes.length ? ` (${notes.join(', ')})` : ''}`;
 }
 
+/** The whole turn log as plain text, as the page shows it ('' when nothing was read). Exported for tests. */
+export function logText(log: Pick<TutorGameLog, 'log' | 'speed'>): string {
+  const lines = narrate(log.log);
+  return log.log
+    .filter((t) => t.events.length)
+    .map((t) =>
+      [
+        t.turn ? `Turn ${t.turn}` : 'Leads',
+        ...(lines.get(t.turn) ?? []).map((l) => (l.sub ? `    ↳ ${l.text}` : `  ${l.text}`)),
+        ...(log.speed ?? []).filter((c) => c.turn === t.turn).map((c) => `  Speed: ${describeClue(c)}`),
+      ].join('\n'),
+    )
+    .join('\n\n');
+}
+
+function CopyLog({ text }: { text: string }) {
+  const [said, setSaid] = useState('Copy Log');
+  const say = (s: string) => {
+    setSaid(s);
+    setTimeout(() => setSaid('Copy Log'), 2000);
+  };
+  return (
+    <button type="button" className={`${SUBTLE} mb-2`} onClick={() => void navigator.clipboard.writeText(text).then(() => say('Copied'), () => say('Couldn’t copy'))}>
+      {said}
+    </button>
+  );
+}
+
 function GameLog({ log }: { log: TutorGameLog }) {
   const lines = narrate(log.log);
+  const text = logText(log);
   return (
     <div className="mt-2 grid gap-3 text-sm md:grid-cols-2">
       <div>
+        {text && <CopyLog text={text} />}
         <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-ink-3">
           Turn log <span className="font-normal normal-case tracking-normal"><span className="text-up">you</span> · <span className="text-down">opponent</span></span>
         </h3>

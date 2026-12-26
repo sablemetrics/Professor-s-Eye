@@ -5,6 +5,7 @@ import { sablemetricsPython, findSablemetrics, tutorCommand, type Sablemetrics }
 import { DATA_DIR, REPLAYS_DIR, REPO_ROOT, TEAMS_DIR } from './paths';
 import { chooseFolderDefault, compressCommand, currentOs, openCommand, pythonPath } from './platform';
 import { tutorRoutes, type TutorOptions } from './routes/tutor';
+import { capabilityRoutes, exportDlss } from './dlss';
 import { webRoutes } from './routes/web';
 import { importTeam, opponentRoutes } from './opponent';
 import { resultsRoutes } from './results';
@@ -78,11 +79,13 @@ export function buildServer(opts: ServerOptions = {}) {
     compress: compressCommand(),
     open: openCommand(),
     chooseFolder: chooseFolderDefault(),
+    ...(currentOs() === 'win32' && { dlss: exportDlss }),
     // A team read from Pokémon Champions (the Box or a team summary) goes into the shared Teams/ folder under its name,
     // updating the team of that name: with Professor's Eye's own game data, so it works without Sablemetrics.
     onBoxTeam: (box) => importTeam(TEAMS_DIR, box.team ?? '', box.paste),
     ...opts.tutor,
   });
+  capabilityRoutes(app);
   sharedDbRoutes(app); // formats, the Pokémon index and translated names, from the shared database
   gameDataRoutes(app); // the published database's files, pulled from GitHub
   opponentRoutes(app, TEAMS_DIR);

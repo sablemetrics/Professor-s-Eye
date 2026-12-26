@@ -1,5 +1,6 @@
 import { GameNamesProvider } from "./lib/gameNamesProvider";
 import { GlobeIcon } from "./components/icons";
+import { WinLossDraw } from "./components/WinLossDraw";
 import { useApi } from "./lib/api";
 import {
   LanguageOptions,
@@ -14,6 +15,7 @@ import { MatchRecorderPage } from "./pages/MatchRecorderPage";
 import { MatchViewerPage } from "./pages/MatchViewerPage";
 import { ResultsLogPage } from "./pages/ResultsLogPage";
 import { ReviewPage } from "./pages/ReviewPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { TeamsPage } from "./pages/TeamsPage";
 import { OverlayPage } from "./pages/OverlayPage";
 
@@ -37,6 +39,7 @@ export function pageFor(route: string) {
   if (route.startsWith("/tools/results")) return <ResultsLogPage />;
   if (route.startsWith("/tools/review")) return <ReviewPage />;
   if (route.startsWith("/tools/teams")) return <TeamsPage />;
+  if (route.startsWith("/tools/settings")) return <SettingsPage />;
   return <MatchRecorderPage />;
 }
 
@@ -109,6 +112,7 @@ export function App() {
                     </p>
                   )}
                   <LanguageSelect />
+                  <WinLossDraw />
                 </div>
               </div>
             </header>

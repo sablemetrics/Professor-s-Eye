@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, session, shell, systemPreferences } from 'electron';
+import { dlssLive } from './dlssLive';
 import { ensureReader } from './reader';
 
 const DIST = __dirname.replace(/app\.asar([\\/]|$)/, 'app.asar.unpacked$1');
@@ -20,6 +21,10 @@ const DIST = __dirname.replace(/app\.asar([\\/]|$)/, 'app.asar.unpacked$1');
 const ROOT = app.isPackaged ? path.join(process.resourcesPath, 'profeye') : path.resolve(__dirname, '..', '..');
 const smoke = process.argv.includes('--smoke');
 let win: BrowserWindow | null = null;
+
+// Chromium windows flicker on some Windows PCs with high or variable refresh rate screens (NVIDIA RTX cards mostly; Claude's
+// own desktop app too: github.com/anthropics/claude-code/issues/79220). Presenting without DirectComposition avoids it.
+if (process.platform === 'win32') app.commandLine.appendSwitch('disable-direct-composition');
 
 function setEnvironment() {
   // Its data lives in the shared save folder (server/src/dataFolder.ts, ~/Documents/Sablemetrics/ProfessorsEye); the user
@@ -42,8 +47,9 @@ async function readerPython(data: string): Promise<string | null> {
 }
 
 function allowCapture() {
-  // The Switch screen is the capture card as a camera (and its sound as a microphone): this app only.
-  const allowed = new Set(['media', 'display-capture', 'fullscreen']);
+  // The Switch screen is the capture card as a camera (and its sound as a microphone): this app only. The Copy buttons may
+  // write to the clipboard; nothing reads it.
+  const allowed = new Set(['media', 'display-capture', 'fullscreen', 'clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(allowed.has(permission)));
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
   if (process.platform === 'darwin') {
@@ -78,18 +84,20 @@ async function start() {
   const address = await server.listen({ host: '127.0.0.1', port: free ? 3002 : 0 });
   (await import('../../server/src/gameData')).pullIfDue(); // the published database's game data, when missing or not checked lately
   allowCapture();
+  dlssLive();
 
   win = new BrowserWindow({
     width: 1400,
     height: 900,
     title: "Professor's Eye",
     backgroundColor: '#17121f',
-    webPreferences: { contextIsolation: true, sandbox: true },
+    // Not slowed down behind other windows or minimized: Auto-record and Streamer Mode's covers for the other windows run in this page.
+    webPreferences: { contextIsolation: true, sandbox: true, preload: path.join(__dirname, 'preload.cjs'), backgroundThrottling: false },
   });
-  // Streamer Mode's second window is opened by the page (about:blank, then drawn into): allowed;
+  // The stream window and the pop-out are opened by the page (about:blank, then drawn into): allowed;
   // links elsewhere open in the browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === 'about:blank' || url.startsWith(address)) return { action: 'allow', overrideBrowserWindowOptions: { title: "Professor's Eye: stream", backgroundColor: '#000000' } };
+    if (url === 'about:blank' || url.startsWith(address)) return { action: 'allow', overrideBrowserWindowOptions: { backgroundColor: '#000000', autoHideMenuBar: true } };
     if (/^https?:/.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
