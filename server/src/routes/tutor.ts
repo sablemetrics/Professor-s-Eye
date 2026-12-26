@@ -517,6 +517,11 @@ export function tutorRoutes(app: FastifyInstance, opts: TutorOptions = {}) {
           const tmp = `${out}.part`;
           const { cmd, args } = compressCmd(input, tmp, recordingQuality(quality()).kbps);
           const c = spawn(cmd, args, { stdio: 'ignore' });
+          try {
+            if (c.pid) os.setPriority(c.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); // a match may be on: the picture and recording first
+          } catch {
+            /* already finished */
+          }
           const finish = (ok: boolean) => {
             try {
               if (ok && fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {

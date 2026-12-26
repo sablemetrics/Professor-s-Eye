@@ -131,8 +131,12 @@ describe("Professor's Eye's server", () => {
 
   it('fills in each OS’s steps', () => {
     expect(compressCommand('darwin')('a.webm', 'b.mp4', 2000).args).toEqual(expect.arrayContaining(['hevc_videotoolbox', '2000k', '2500k']));
-    expect(compressCommand('win32')('a.webm', 'b.mp4', 700).args).toContain('libx265');
-    expect(compressCommand('linux')('a.webm', 'b.mp4', 12000).args.at(-1)).toBe('b.mp4');
+    // An NVIDIA card compresses when there is one; software is held to part of the processor.
+    expect(compressCommand('win32', () => true)('a.webm', 'b.mp4', 700).args).toEqual(expect.arrayContaining(['hevc_nvenc', '700k', '875k']));
+    const software = compressCommand('win32', () => false)('a.webm', 'b.mp4', 700).args;
+    expect(software).toContain('libx265');
+    expect(software.join(' ')).toMatch(/pools=\d+/);
+    expect(compressCommand('linux', () => false)('a.webm', 'b.mp4', 12000).args.at(-1)).toBe('b.mp4');
     expect(openCommand('darwin')('/x').cmd).toBe('open');
     expect(openCommand('win32')('C:\\x').cmd).toBe('explorer');
     expect(openCommand('linux')('/x').cmd).toBe('xdg-open');
