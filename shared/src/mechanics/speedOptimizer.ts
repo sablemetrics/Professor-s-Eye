@@ -115,6 +115,11 @@ export interface SpeedBenchmark {
   needed: number | null;
   /** A target the player pinned. */
   pinned?: boolean;
+  /**
+   * The Speeds it could have in this situation with any build of its (its item and ability kept): no Speed points and a
+   * Speed-lowering nature up to 32 points and a Speed-raising one. `speed` is its usual set's place in it.
+   */
+  range?: { min: number; max: number };
 }
 
 export interface SpeedPlan {
@@ -156,7 +161,8 @@ export function optimizeSpeed(o: SpeedOptions): SpeedOptimizeResult {
   };
 
   // Their speeds per scenario.
-  type Bench = { key: string; name: string; scenario: SpeedScenario; speed: number; weight: number; full: number; ours: (n: string | null, it: string | null, s: number) => number; pin: boolean };
+  type Range = { min: number; max: number };
+  type Bench = { key: string; name: string; scenario: SpeedScenario; speed: number; weight: number; full: number; ours: (n: string | null, it: string | null, s: number) => number; pin: boolean; range?: Range };
   const benches: Bench[] = [];
   const ourField = (tailwind: boolean): CalcInput['field'] => {
     const ab = SPEED_ABILITY_FIELD[id(o.mon.ability)];
@@ -177,25 +183,29 @@ export function optimizeSpeed(o: SpeedOptions): SpeedOptimizeResult {
   const threatTotal = o.threats.reduce((a, t) => a + t.weight, 0) || 1;
   const pinned = new Set(o.pinned ?? []);
   for (const t of o.threats) {
-    const add = (scenario: SpeedScenario, speed: number | null, w: number, mine = ours(false)) => {
+    // A situation's Speed for a build of its: its own set, and the slowest and fastest builds (its range).
+    const add = (scenario: SpeedScenario, at: (m: CalcMon) => number | null, w: number, mine = ours(false)) => {
+      const speed = at(t.set);
       const pin = pinned.has(speedTargetId({ key: t.key, scenario }));
-      if (speed != null && (pin || (use.has(scenario) && w > 0 && (t.weight * w) / threatTotal >= (o.minShare ?? 0))))
-        benches.push({ key: t.key, name: t.name, scenario, speed, weight: t.weight * w * Math.max(0, Math.min(1, t.worth ?? 1)), full: t.weight * w, ours: mine, pin });
+      if (speed == null || !(pin || (use.has(scenario) && w > 0 && (t.weight * w) / threatTotal >= (o.minShare ?? 0)))) return;
+      const lo = at({ ...t.set, nature: 'Brave', sp: { spe: 0 } });
+      const hi = at({ ...t.set, nature: 'Jolly', sp: { spe: MAX_SP_PER_STAT } });
+      const range = lo != null && hi != null ? { min: Math.min(lo, speed), max: Math.max(hi, speed) } : undefined;
+      benches.push({ key: t.key, name: t.name, scenario, speed, weight: t.weight * w * Math.max(0, Math.min(1, t.worth ?? 1)), full: t.weight * w, ours: mine, pin, range });
     };
-    const plain = spe(t.set);
-    add('neutral', plain, SCENARIO_WEIGHT.neutral);
+    add('neutral', (m) => spe(m), SCENARIO_WEIGHT.neutral);
     if (!o.trickRoom) {
-      add('their-tailwind', spe(t.set, { ...base, attackerSide: { tailwind: true } }), SCENARIO_WEIGHT['their-tailwind']);
-      add('our-tailwind', plain, SCENARIO_WEIGHT['our-tailwind'], ours(true));
-      add('icy-wind', spe({ ...t.set, boosts: { ...t.set.boosts, spe: (t.set.boosts?.spe ?? 0) - 1 } }), SCENARIO_WEIGHT['icy-wind']);
+      add('their-tailwind', (m) => spe(m, { ...base, attackerSide: { tailwind: true } }), SCENARIO_WEIGHT['their-tailwind']);
+      add('our-tailwind', (m) => spe(m), SCENARIO_WEIGHT['our-tailwind'], ours(true));
+      add('icy-wind', (m) => spe({ ...m, boosts: { ...m.boosts, spe: (m.boosts?.spe ?? 0) - 1 } }), SCENARIO_WEIGHT['icy-wind']);
       if ((t.scarfShare ?? 0) > 0.05 && t.set.item !== 'Choice Scarf')
-        add('scarf', spe({ ...t.set, item: 'Choice Scarf' }), SCENARIO_WEIGHT.scarf * t.scarfShare!);
+        add('scarf', (m) => spe({ ...m, item: 'Choice Scarf' }), SCENARIO_WEIGHT.scarf * t.scarfShare!);
       const ab = id(t.set.ability);
-      if (ab === 'unburden') add('ability', spe({ ...t.set, abilityOn: true }), SCENARIO_WEIGHT.ability);
+      if (ab === 'unburden') add('ability', (m) => spe({ ...m, abilityOn: true }), SCENARIO_WEIGHT.ability);
       // Its weather / terrain speed ability, unless our own is on in a different one (one weather at a time: their
       // Swift Swim can't be on in our sun; their Chlorophyll in our sun can).
       else if (SPEED_ABILITY_FIELD[ab] && !(ourCondition && JSON.stringify(ourCondition) !== JSON.stringify(SPEED_ABILITY_FIELD[ab])))
-        add('ability', spe(t.set, { ...base, ...SPEED_ABILITY_FIELD[ab] }), SCENARIO_WEIGHT.ability);
+        add('ability', (m) => spe(m, { ...base, ...SPEED_ABILITY_FIELD[ab] }), SCENARIO_WEIGHT.ability);
     }
   }
   const total = benches.reduce((a, b) => a + b.full, 0) || 1;
@@ -239,6 +249,7 @@ export function optimizeSpeed(o: SpeedOptions): SpeedOptimizeResult {
     return {
       key: b.key, name: b.name, scenario: b.scenario, speed: b.speed, weight: b.weight / total,
       before, after, beatBefore: beats(b, before), beatAfter: beats(b, after), needed, ...(b.pin ? { pinned: true } : {}),
+      ...(b.range ? { range: b.range } : {}),
     };
   });
   benchmarks.sort((a, b) => b.weight - a.weight);
