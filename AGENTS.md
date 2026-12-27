@@ -52,6 +52,7 @@ python3 scripts/export_names.py
 | OCR (per OS) | `sim/tutor/ocr.py`: Vision on a Mac, Tesseract elsewhere, `TUTOR_OCR` overrides |
 | An OS-specific step (folder picker, encoder) | `server/src/platform.ts` (Professor's Eye only) |
 | DLSS (Windows, GeForce RTX) | the helper `native/dlss/` (C++; `app/build.mjs` builds it into `dist/bin` when Visual Studio's C++ tools are there), exports and `GET /api/capabilities` in `server/src/dlss.ts`, every video shown (live, stream window, pop-out, replays) `app/src/dlssLive.ts` + `preload.ts` → `web/src/lib/dlss.ts` (finished frames go from the helper straight to the page over a loopback connection; never as shared GPU textures, which hung the driver), settings `web/src/pages/SettingsPage.tsx`, the rest of the controls `web/src/components/Dlss.tsx`; FPS counter for every video, with or without DLSS: `web/src/components/Fps.tsx` |
+| Results Log and its matchups (your record and knockouts against each Pokémon they brought) | `server/src/results.ts` (`battleNames`: misread names and nicknames; `knockouts`), `web/src/pages/ResultsLogPage.tsx` (`matchups`) |
 | The companion link | `server/src/sablemetrics.ts` |
 | Your team, View Opponent's Team | `server/src/opponent.ts` (`/api/my-teams`, `/api/opponent-team`: best-matching team, mismatch), the calcs `server/src/reverse.ts` (game data `sim/dex.json` from `npm run names`), `web/src/components/MyTeam.tsx`, `OpponentTeam.tsx` |
 | Window, permissions, packaging | `app/src/main.ts`, `app/package.json` `build` |

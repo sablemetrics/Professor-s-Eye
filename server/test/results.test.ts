@@ -4,7 +4,7 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import type { TutorGameLog } from '@sablemetrics/shared';
-import { gameFrom, playedAt, resultsRoutes, type ResultsGame } from '../src/results';
+import { battleNames, gameFrom, knockouts, playedAt, resultsRoutes, type ResultsGame } from '../src/results';
 import type { Dex } from '../src/reverse';
 
 const base = { hp: 80, atk: 80, def: 80, spa: 80, spd: 80, spe: 80 };
@@ -33,6 +33,34 @@ describe('Results Log from match footage', () => {
     expect(gameFrom('x', log('lost'), [], {}, dex)!.result).toBe('loss');
     expect(gameFrom('x', log(null), [], {}, dex)!.result).toBeNull(); // not finished: no result yet
     expect(playedAt('match.log.json')).toBeNull();
+  });
+
+  it('credits knockouts to the move that made them, and sorts out misread names', () => {
+    const ev = (type: string, actor: string, foe = false, o = {}) => ({ type, actor, ...(foe && { foe }), ...o });
+    const g = {
+      ...log('won'),
+      sides: {
+        you: seen(['Charizard', 'Snorlux', 'he opposing Gengar', 'The opposing', 'Bubbles']),
+        foe: seen(['Gengar', '1) gengar', 'Pikachu', 'Zzyzx']),
+      },
+      log: [
+        { turn: 1, events: [ev('move_used', 'Charizard', false, { move: 'Heat Wave' }), ev('hp', 'Pikachu', true, { from: 100, hp: 0 }), ev('effective', 'Pikachu', true), ev('fainted', 'Pikachu', true), ev('fainted', '1) gengar', true), ev('fainted', 'he opposing Gengar')] },
+        // Its own recoil, then a faint nothing explains, then theirs.
+        { turn: 2, events: [ev('move_used', 'Charizard', false, { move: 'Flare Blitz' }), ev('recoil', 'Charizard'), ev('fainted', 'Charizard')] },
+        { turn: 3, events: [ev('fainted', 'Bubbles'), ev('move_used', 'he opposing Gengar', false, { move: 'Shadow Ball' }), ev('fainted', 'Snorlux')] },
+      ],
+    } as unknown as TutorGameLog;
+    const mine = paste.replace('Blastoise', 'Bubbles (Blastoise)');
+    const team = { id: 3, name: 'Kanto', paste: mine, species: SIX, savedAt: '' };
+    const game = gameFrom('x', g, [team], { team: 3 }, dex)!;
+    expect(game.brought).toEqual(['Charizard', 'Snorlax', 'Blastoise']);
+    expect(game.theirBrought).toEqual(['Gengar', 'Pikachu', 'Zzyzx']); // a name nothing fits stays as read
+    expect(game.kos).toEqual([
+      { by: 'Charizard', target: 'Pikachu', foe: false },
+      { by: 'Charizard', target: 'Gengar', foe: false },
+      { by: 'Gengar', target: 'Snorlax', foe: true },
+    ]);
+    expect(knockouts(log('won'), battleNames(log('won'), dex))).toEqual([]);
   });
 
   it('lists games newest first and keeps your corrections (result, notes, hidden)', async () => {

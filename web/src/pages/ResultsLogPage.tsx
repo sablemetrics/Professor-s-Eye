@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { sendJson, useApi } from '../lib/api';
 import { ToolsTabs } from '../components/ToolsTabs';
 import { Card, Empty, ErrorNote, Skeleton } from '../components/ui';
@@ -13,6 +13,8 @@ export interface ResultsGame {
   theirs: string[];
   brought: string[];
   theirBrought: string[];
+  /** Knockouts by a move (`foe`: theirs knocked out yours). */
+  kos: { by: string; target: string; foe: boolean }[];
   team: { id: number; name: string } | null;
   teamPicked: boolean;
   notes: string;
@@ -55,14 +57,127 @@ export function stats(games: ResultsGame[]) {
   };
 }
 
+export interface Matchup {
+  name: string;
+  record: Record;
+  /** Times yours knocked it out, and times it knocked out one of yours. */
+  kos: number;
+  lost: number;
+}
+export const MATCHUP_ORDER = { met: 'Most faced', worst: 'You lose to most', best: 'You beat most' } as const;
+
+/**
+ * How you do against each Pokémon opponents brought (seen in battle), with one saved team or all of them, and with each
+ * Pokémon of yours that was in those games. Best and worst go by wins minus losses, not the win rate, so one lost game
+ * doesn't outrank a Pokémon you keep losing to.
+ */
+export function matchups(games: ResultsGame[], team: number | null = null, order: keyof typeof MATCHUP_ORDER = 'met'): (Matchup & { yours: Matchup[] })[] {
+  const shown = games.filter((g) => !g.hidden && g.result && (team == null || g.team?.id === team));
+  const net = (m: Matchup) => m.record.wins - m.record.losses;
+  const met = (a: Matchup, b: Matchup) => b.record.games - a.record.games || a.name.localeCompare(b.name);
+  const best = (a: Matchup, b: Matchup) => net(b) - net(a) || b.kos - b.lost - (a.kos - a.lost) || met(a, b);
+  const row = (name: string, gs: ResultsGame[], foe: string, mine?: string): Matchup => {
+    const kos = gs.flatMap((g) => g.kos);
+    const count = (theirs: boolean) =>
+      kos.filter((k) => k.foe === theirs && (theirs ? k.by : k.target) === foe && (!mine || (theirs ? k.target : k.by) === mine)).length;
+    return { name, record: record(gs), kos: count(false), lost: count(true) };
+  };
+  return [...new Set(shown.flatMap((g) => g.theirBrought))]
+    .map((foe) => {
+      const gs = shown.filter((g) => g.theirBrought.includes(foe));
+      const mine = [...new Set(gs.flatMap((g) => g.brought))];
+      return { ...row(foe, gs, foe), yours: mine.map((m) => row(m, gs.filter((g) => g.brought.includes(m)), foe, m)).sort(best) };
+    })
+    .sort(order === 'met' ? met : order === 'best' ? best : (a, b) => net(a) - net(b) || a.kos - a.lost - (b.kos - b.lost) || met(a, b));
+}
+
 const recText = (r: Record) => `${r.wins}–${r.losses}${r.ties ? `–${r.ties}` : ''} (${Math.round(r.rate * 100)}%)`;
 const RESULT_TEXT = { win: 'Win', loss: 'Loss', tie: 'Tie' } as const;
+
+function Matchups({ games }: { games: ResultsGame[] }) {
+  const [team, setTeam] = useState<number | null>(null);
+  const [order, setOrder] = useState<keyof typeof MATCHUP_ORDER>('met');
+  const [open, setOpen] = useState<string | null>(null);
+  const teams = [...new Map(games.flatMap((g) => (g.team && !g.hidden && g.result ? [[g.team.id, g.team.name] as const] : [])))];
+  const picked = teams.some(([id]) => id === team) ? team : null; // its last game was hidden or moved to another team
+  const rows = matchups(games, picked, order);
+  const cells = (m: Matchup) => (
+    <>
+      <td className="py-1 pl-2 text-right whitespace-nowrap">{recText(m.record)}</td>
+      <td className="py-1 pl-2 text-right">{m.kos}</td>
+      <td className="py-1 pl-2 text-right">{m.lost}</td>
+    </>
+  );
+  return (
+    <Card
+      title={tr('Matchups')}
+      subtitle={tr('Your record when they brought each Pokémon, and who knocked out whom. Pick one to see how each of yours did against it.')}
+      action={
+        <div className="flex flex-wrap gap-2">
+          <select aria-label={tr('Team')} className="input py-0.5 text-xs" value={picked ?? ''} onChange={(e) => setTeam(e.target.value ? Number(e.target.value) : null)}>
+            <option value="">{tr('All teams')}</option>
+            {teams.map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <select aria-label={tr('Order')} className="input py-0.5 text-xs" value={order} onChange={(e) => setOrder(e.target.value as keyof typeof MATCHUP_ORDER)}>
+            {Object.entries(MATCHUP_ORDER).map(([k, label]) => (
+              <option key={k} value={k}>
+                {tr(label)}
+              </option>
+            ))}
+          </select>
+        </div>
+      }
+    >
+      {rows.length ? (
+        <div className="max-h-96 overflow-auto pr-4">
+          <table className="w-full text-sm tabular-nums">
+            <thead className="sticky top-0 bg-surface text-xs text-ink-3">
+              <tr>
+                <th className="py-1 text-left font-medium">{tr('They brought')}</th>
+                <th className="py-1 pl-2 text-right font-medium">{tr('Record')}</th>
+                <th className="py-1 pl-2 text-right font-medium">{tr("You KO'd it")}</th>
+                <th className="py-1 pl-2 text-right font-medium">{tr("It KO'd yours")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((m) => (
+                <Fragment key={m.name}>
+                  <tr className="border-t border-line">
+                    <td className="py-1">
+                      <button type="button" className="text-left hover:underline" aria-expanded={open === m.name} onClick={() => setOpen(open === m.name ? null : m.name)}>
+                        {m.name}
+                      </button>
+                    </td>
+                    {cells(m)}
+                  </tr>
+                  {open === m.name &&
+                    m.yours.map((y) => (
+                      <tr key={y.name} className="bg-surface-2 text-xs text-ink-2">
+                        <td className="py-1 pl-4">{trf('with {0}', [y.name])}</td>
+                        {cells(y)}
+                      </tr>
+                    ))}
+                </Fragment>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="text-sm text-ink-3">{tr('Nothing yet: a game counts once it has a result. Set a missing one under Games.')}</p>
+      )}
+    </Card>
+  );
+}
 
 /**
  * Results Log (it moved here from Sablemetrics): your games, filled in from your match footage. Each recording with a
  * turn log (recorded, streamed or watched live, then read) is a game: its result, both teams from team preview, what
  * each side brought, and which of your saved teams it was (the closest match; pick another if it's wrong). Your record
- * overall, by team and against each Pokémon. Corrections and notes stay on this computer.
+ * overall, by team and against each Pokémon, with knockouts (Matchups). Corrections and notes stay on this computer.
  */
 export function ResultsLogPage() {
   const [version, setVersion] = useState(0);
@@ -99,7 +214,7 @@ export function ResultsLogPage() {
       )}
       {games.data && games.data.length > 0 && (
         <>
-          <div className="grid gap-4 md:grid-cols-3">
+          <div className={`grid gap-4 ${s.byOpponent.length ? 'md:grid-cols-3' : 'md:grid-cols-2'}`}>
             <Card title={tr('Overall')}>
               <p className="text-2xl font-bold tabular-nums">{recText(s.all)}</p>
               <p className="text-xs text-ink-3">{trf('{0} games with a result', [s.all.games])}</p>
@@ -114,17 +229,20 @@ export function ResultsLogPage() {
                 ))}
               </ul>
             </Card>
-            <Card title={tr('Against each Pokémon')} subtitle={tr('On their six, most met first')}>
-              <ul className="max-h-48 space-y-1 overflow-y-auto text-sm">
-                {s.byOpponent.map((t) => (
-                  <li key={t.name} className="flex justify-between gap-2">
-                    <span className="truncate">{t.name}</span>
-                    <span className="tabular-nums text-ink-2">{recText(t.record)}</span>
-                  </li>
-                ))}
-              </ul>
-            </Card>
+            {s.byOpponent.length > 0 && (
+              <Card title={tr('Against each Pokémon')} subtitle={tr('On their six, most met first')}>
+                <ul className="max-h-48 space-y-1 overflow-y-auto text-sm">
+                  {s.byOpponent.map((t) => (
+                    <li key={t.name} className="flex justify-between gap-2">
+                      <span className="truncate">{t.name}</span>
+                      <span className="tabular-nums text-ink-2">{recText(t.record)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </Card>
+            )}
           </div>
+          <Matchups games={games.data} />
           <Card
             title={tr('Games')}
             action={
